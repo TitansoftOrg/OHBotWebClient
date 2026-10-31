@@ -1,16 +1,20 @@
-const { app, Menu } = require('electron');
+const { app, Menu } = require("electron");
 const path = require("path");
-const fs = require('fs');
+const fs = require("fs");
 const settings = require("electron-settings");
 const defaultSettings = require("./defaultSettings.json");
 
 class Core {
-    constructor() {
+    constructor(launch) {
         return (async () => {
             this.app = app;
-            global.app = app;
-            this.appReady = false;
-            this.ppapi_flash_path;
+            this.ppapi_flash_path = null;
+
+            // Every game account gets its own profile - window places, cache, Flash's local storage - so two
+            // accounts can be open side by side without sharing anything.
+            if (launch && launch.profile) {
+                this.app.setPath("userData", path.join(this.app.getPath("appData"), "OH Bot Web Client", "profiles", launch.profile));
+            }
 
             this.ppapi();
 
@@ -20,56 +24,40 @@ class Core {
                 this.app.disableHardwareAcceleration();
             }
 
-            if (settings.getSync().Settings.NoSandbox) {
-                this.app.commandLine.appendSwitch('--no-sandbox');
-            }
-
-            this.app.commandLine.appendSwitch('ignore-certificate-errors');
-
-            process.env['ELECTRON_DISABLE_SECURITY_WARNINGS'] = 'true';
-
-            this.app.setAsDefaultProtocolClient('darkorbit-client');
-
             Menu.setApplicationMenu(Menu.buildFromTemplate([{ label: "File", submenu: [{ role: "reload" }, { role: "close" }] }]));
 
             await this.app.whenReady();
-            this.appReady = true;
 
             // https://github.com/advisories/GHSA-3p22-ghq8-v749
-            this.app.on('web-contents-created', (event, webContents) => {
-                webContents.on('select-bluetooth-device', (event, devices, callback) => {
-                  event.preventDefault();
-                  callback('');
+            this.app.on("web-contents-created", (event, webContents) => {
+                webContents.on("select-bluetooth-device", (event, devices, callback) => {
+                    event.preventDefault();
+                    callback("");
                 });
-              });
+            });
 
             return this;
-        })()
+        })();
     }
 
+    // The setup ships the Windows Flash plugin only (resources/flash); a source checkout keeps it in ./flash.
     ppapi() {
-        if (process.platform == 'win32') {
-            this.ppapi_flash_path = path.join(app.getAppPath(), '../flash/pepflashplayer.dll');
-            if (!fs.existsSync(this.ppapi_flash_path)) {
-                this.ppapi_flash_path = path.join(app.getAppPath(), './flash/pepflashplayer.dll');
-            }
-        } else if (process.platform == 'linux') {
-            this.ppapi_flash_path = path.join(process.resourcesPath.split("/")[1] === "tmp" ? process.resourcesPath : app.getAppPath(), './flash/libpepflashplayer.so');
-            this.app.commandLine.appendSwitch("--no-sandbox");
-        } else if (process.platform == 'darwin') {
-            this.ppapi_flash_path = path.join(app.getAppPath(), `../flash/PepperFlashPlayer.plugin`);
-            if (!fs.existsSync(this.ppapi_flash_path)) {
-                this.ppapi_flash_path = path.join(app.getAppPath(), './flash/PepperFlashPlayer.plugin');
-            }
+        if (process.platform !== "win32") {
+            return;
         }
 
-        this.app.commandLine.appendSwitch('ppapi-flash-path', this.ppapi_flash_path);
+        this.ppapi_flash_path = path.join(this.app.getAppPath(), "../flash/pepflashplayer.dll");
+        if (!fs.existsSync(this.ppapi_flash_path)) {
+            this.ppapi_flash_path = path.join(this.app.getAppPath(), "./flash/pepflashplayer.dll");
+        }
+
+        this.app.commandLine.appendSwitch("ppapi-flash-path", this.ppapi_flash_path);
     }
 
     settings() {
         settings.configure({
             atomicSave: true,
-            fileName: 'settings.json',
+            fileName: "settings.json",
             prettify: true
         });
 
@@ -78,16 +66,15 @@ class Core {
         } else {
             let backup = settings.getSync();
 
-            const isObject = x =>
-                Object(x) === x
+            const isObject = x => Object(x) === x;
 
             const merge = (left = {}, right = {}) =>
                 Object.entries(right)
                 .reduce((acc, [k, v]) =>
                     isObject(v) && isObject(left[k]) ? { ...acc, [k]: merge(left[k], v) } : { ...acc, [k]: v }, left
-                )
+                );
 
-            settings.setSync(merge(defaultSettings, backup))
+            settings.setSync(merge(defaultSettings, backup));
         }
     }
 }

@@ -1,397 +1,662 @@
-const { BrowserWindow, ipcMain, dialog } = require('electron');
-const settings = require("electron-settings");
-const fs = require("fs");
+const { app, BrowserView, BrowserWindow, dialog, ipcMain, Menu, session, shell } = require("electron");
 const path = require("path");
+const settings = require("electron-settings");
 
+const gameLanguage = require("./gameLanguage");
+const startSocksBridge = require("./socksBridge");
 const tools = require("./tools");
-const update = require("./update");
-const useragent = require("./useragent");
-const Settings = require("./settings/settings");
-const Credentials = require("./credentials/credentials");
-const DarkDev = require("./darkDev/darkDev");
-const Api = require("./api");
+const getUserAgent = require("./useragent");
+
+const TITLE = "OH Bot Web Client";
+
+// A wrong proxy password makes Chromium ask again and again; past this many tries the request fails instead.
+const MAX_PROXY_LOGINS = 3;
+
+// The tab strip and the address bar over the pages (tabs/bar.html). In full screen the page gets the whole window.
+const BAR_HEIGHT = 68;
+
+// What a new tab opens.
+const BLANK = "about:blank";
+
+// What every page but the game's sites gets, and those too with the address bar's BP switch off: a current Chrome.
+// Not the engine's own version: Chromium 87 (Flash ends with Electron 11) gets Google's old basic page and is turned
+// away by many sites.
+const CHROME_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+
+// The game's own sites (the site, the client's files, the board), which get the BigPoint client's agent.
+const BIGPOINT_DOMAINS = ["darkorbit.com", "bpsecure.com", "bigpoint.com", "bigpoint.net"];
 
 class Client {
-    constructor(core) {
+    constructor(core, launch) {
         return (async () => {
-            update();
             this.core = core;
-            this.arg = tools.commandLine();
-            this.useragent = await useragent();
+            this.launch = launch;
+            this.tabs = [];
+            this.active = null;
+            this.nextTabId = 1;
 
-            if (this.arg.api) {
-                console.log("api");
-                console.log("Arguments:");
-                console.log(this.arg);
-                global.api = this.arg.api;
-                global.dev = this.arg.dev;
-                ipcMain.handle("getIdBrowser", async (event) => event.sender.id);
-                ipcMain.handle("getAppMetrics", async () => this.core.app.getAppMetrics());
-                this.createWindow("api");
+            if (launch && launch.error) {
+                dialog.showErrorBox(TITLE, launch.error);
+                app.quit();
                 return this;
             }
 
-            this.menuTray;
-            this.tray = tools.tray(this);
-            this.config = new Settings(this);
-            this.credentials = new Credentials(this);
-            this.api = new Api();
-            this.darkDev;
+            // Opened by the bot: an in-memory session, so the bot's session id never reaches the disk and nothing
+            // of it is left behind when the browser closes. Opened by hand: the normal, kept session.
+            this.session = launch ? session.fromPartition(`ohwc-${process.pid}`) : session.defaultSession;
 
-            if (this.arg.dev) {
-                this.darkDev = new DarkDev(this);
-                console.log("Settings:");
-                console.log(settings.getSync());
-                console.log("Arguments:");
-                console.log(this.arg);
-                console.log(`Ppapi flash: ${this.core.ppapi_flash_path}`);
-                console.log("Data GPU:");
-                console.log(await this.core.app.getGPUFeatureStatus());
+            if (launch && launch.proxy) {
+                try {
+                    await this.useProxy(launch.proxy);
+                } catch (err) {
+                    // Never on without it: the site would see the user's own address.
+                    dialog.showErrorBox(TITLE, `The proxy can't be used: ${err.message}`);
+                    app.quit();
+                    return this;
+                }
             }
 
-            tools.contextMenu(this.arg.dev);
+            // The site serves the game page to the official client's agent, so its own sites get it while the
+            // address bar's switch is on (every start is); every other site gets a normal Chrome's. Chosen per
+            // request: one page loads from both kinds of site.
+            this.useragent = await getUserAgent(this.session);
+            this.bigpointAgent = true;
+            this.session.setUserAgent(CHROME_AGENT);
+            this.session.webRequest.onBeforeSendHeaders((details, callback) => {
+                const requestHeaders = details.requestHeaders;
+                requestHeaders["User-Agent"] = this.agentFor(details.url);
+                callback({ requestHeaders });
+            });
 
-            this.createWindow("client");
-
-            if (!settings.getSync().master && typeof this.arg.login === "undefined" && typeof this.arg.sid === "undefined" && !settings.getSync().hideMasterRegister) {
-                this.credentials.mb.showWindow();
+            if (launch) {
+                await this.session.cookies.set({ url: this.origin(), name: "dosid", value: launch.dosid, secure: true });
             }
 
-            this.core.app.on("browser-window-created", () => {
-                this.setCustomLoad();
-                this.setCustomJs();
-                this.setCustomCss();
-            })
+            app.on("window-all-closed", () => app.quit());
 
-            ipcMain.handle("getAppPath", async () => this.core.app.getAppPath());
+            this.createWindow();
+
+            // The account's start page on the cookie, where the official client lands after its login (29.10.2026
+            // capture). The server's root ("/?dosid=") is its logged-out home page whatever the session, so the
+            // browser looked logged out there; a session the site refuses here comes back with a loginError.
+            // It opens in the game language last picked here, else in the system's (English when the game hasn't it).
+            const saved = settings.getSync().Settings.GameLanguage;
+            this.language = gameLanguage.isKnown(saved) ? saved : gameLanguage.fromLocale(app.getLocale());
+            const start = launch ? `${this.origin()}/indexInternal.es?action=internalStart` : "https://www.darkorbit.com/";
+            this.openTab(gameLanguage.withLanguage(start, this.language));
 
             return this;
-        })()
+        })();
     }
 
-    createWindow(type, url) {
-        let window;
-        let options = {
-            'width': this.arg.size ? this.arg.size[0] : settings.getSync()[type].width,
-            'height': this.arg.size ? this.arg.size[1] : settings.getSync()[type].height,
-            'x': settings.getSync()[type].x,
-            'y': settings.getSync()[type].y,
-            'webPreferences': {
-                'preload': `${__dirname}/inject/${this.arg.api ? "ws" : "main"}.js`,
-                'contextIsolation': true,
-                'nodeIntegration': true,
-                'enableRemoteModule': true,
-                'plugins': true,
-                'devTools': this.arg.dev,
-                'offscreen': this.arg.offscreen
-            }
-        };
+    origin() {
+        return `https://${this.launch.server}.darkorbit.com`;
+    }
 
-        if (this.arg.size) {
-            delete this.arg.size;
+    // Everything the pages load goes out through the bot's proxy, so the site sees one address for both. Chromium
+    // can't log in to a SOCKS5 proxy, so one with a username is reached through a bridge on the loopback
+    // (socksBridge.js) that logs in for it.
+    async useProxy(proxy) {
+        if (proxy.type === "socks5" && proxy.username) {
+            const port = await startSocksBridge(proxy);
+            await this.session.setProxy({ proxyRules: `socks5://127.0.0.1:${port}` });
+            return;
         }
 
-        window = new BrowserWindow(options);
+        await this.session.setProxy({ proxyRules: `${proxy.type}://${proxy.host}:${proxy.port}` });
 
-        window.setMenuBarVisibility(false);
-
-        if (this.arg.dev) {
-            window.webContents.openDevTools();
-        }
-
-        window.webContents.setBackgroundThrottling(settings.getSync().Settings.BackgroundThrottling);
-
-        this.setCustomLoad();
-        this.setCustomJs();
-        this.setCustomCss();
-
-        if (this.arg.login) {
-            if (this.arg.login.length === 2) {
-                window.webContents.once('did-finish-load', () => {
-                    window.webContents.send("login", this.arg.login)
-                    delete this.arg.login;
-                });
-            }
-        }
-
-        if (process.argv[1]) {
-            if (process.argv[1].includes("darkorbit-client://") && (process.argv[1].includes("dosid") || process.argv[1].includes("sid"))) {
-                this.arg.dosid = process.argv[1].split("darkorbit-client://")[1];
-            }
-        }
-
-        if (this.arg.dosid) {
-            let check;
-            try {
-                new URL(this.arg.dosid);
-                let checkSID = this.arg.dosid.search(/(dosid|sid)/);
-                if (checkSID) {
-                    check = true;
-                }
-            } catch (err) {
-                check = false;
+        let tries = 0;
+        app.on("login", (event, webContents, details, authInfo, callback) => {
+            if (!authInfo.isProxy || !proxy.username || tries >= MAX_PROXY_LOGINS) {
+                return;
             }
 
-            if (check) {
-                let sid = this.arg.dosid.match(/[?&](dosid|sid)=([^&]+)/);
-                let baseUrl = new URL(this.arg.dosid).origin;
+            tries++;
+            event.preventDefault();
+            callback(proxy.username, proxy.password || "");
+        });
+    }
 
-                if (sid !== null && baseUrl !== null) {
-                    let cookie = { url: baseUrl, name: 'dosid', value: sid[2] };
-                    window.webContents.session.cookies.set(cookie);
-                    window.loadURL(`${baseUrl}/indexInternal.es?action=internalStart`, { userAgent: this.useragent });
-                }
+    // One window: the tab strip is the window's own page, every site page is a BrowserView under it.
+    createWindow() {
+        const place = settings.getSync().client;
+        this.window = new BrowserWindow({
+            width: place.width,
+            height: place.height,
+            x: place.x,
+            y: place.y,
+            title: TITLE,
+            backgroundColor: "#060a12",
+            webPreferences: {
+                preload: path.join(__dirname, "tabs", "preload.js"),
+                partition: "ohwc-bar",
+                contextIsolation: true,
+                nodeIntegration: false,
+                enableRemoteModule: false,
+                devTools: false
+            }
+        });
+
+        this.window.setMenuBarVisibility(false);
+        this.window.loadFile(path.join(__dirname, "tabs", "bar.html"));
+        tools.settingsWindow(this.window, "client");
+
+        for (const name of ["resize", "maximize", "unmaximize", "enter-full-screen", "leave-full-screen"]) {
+            this.window.on(name, () => this.layout());
+        }
+
+        // The page title must not replace the window's.
+        this.window.on("page-title-updated", event => event.preventDefault());
+
+        // Clicking the strip focuses it; the tab keys still work there.
+        this.window.webContents.on("before-input-event", (event, input) => this.onKey(event, input));
+
+        ipcMain.on("ohwc-tabs", (event, message) => {
+            if (this.window.isDestroyed() || event.sender.id !== this.window.webContents.id || !message) {
+                return;
+            }
+
+            const tab = this.tabs.find(t => t.id === message.id);
+            if (message.action === "ready") {
+                this.sendTabs();
+            } else if (message.action === "select" && tab) {
+                this.select(tab);
+            } else if (message.action === "close" && tab) {
+                this.closeTab(tab);
+            } else if (message.action === "move" && tab && Number.isInteger(message.value)) {
+                this.moveTab(tab, message.value);
+            } else if (message.action === "menu" && tab) {
+                this.tabMenu(tab);
+            } else if (["back", "forward", "reload", "stop"].includes(message.action)) {
+                this.navigate(message.action);
+            } else if (message.action === "go" && typeof message.value === "string" && message.value.length <= 8192) {
+                this.go(message.value);
+            } else if (message.action === "agent") {
+                this.setBigpointAgent(!this.bigpointAgent);
+            } else if (message.action === "new") {
+                this.newTab();
+            }
+        });
+    }
+
+    openTab(url) {
+        const view = new BrowserView({
+            webPreferences: {
+                preload: `${__dirname}/inject/main.js`,
+                session: this.session,
+                contextIsolation: true,
+                nodeIntegration: false,
+                enableRemoteModule: false,
+                plugins: true,
+                devTools: true
+            }
+        });
+        view.setBackgroundColor("#000000");
+
+        const tab = { id: this.nextTabId++, view, title: "", url, loading: true };
+        this.tabs.push(tab);
+
+        const contents = view.webContents;
+        contents.setBackgroundThrottling(settings.getSync().Settings.BackgroundThrottling);
+
+        // WebRTC could reveal the real address past the proxy.
+        if (this.launch && this.launch.proxy) {
+            contents.setWebRTCIPHandlingPolicy("disable_non_proxied_udp");
+        }
+
+        tools.contextMenu(view, this.window, {
+            openTab: link => this.openLinkInTab(link),
+            gameLanguage: () => this.language,
+            setGameLanguage: code => this.setGameLanguage(code, contents),
+            inspect: (x, y) => inspect(contents, x, y),
+            toggleDevTools: () => toggleDevTools(contents)
+        });
+
+        contents.on("page-title-updated", (event, title) => {
+            tab.title = title;
+            this.sendTabs();
+        });
+        contents.on("did-start-loading", () => {
+            tab.loading = true;
+            this.sendTabs();
+        });
+        contents.on("did-stop-loading", () => {
+            tab.loading = false;
+            this.sendTabs();
+        });
+        contents.on("did-navigate", (event, link) => {
+            tab.url = link;
+            this.checkSession(link);
+            this.sendTabs();
+        });
+        // An empty tab is dark like the rest of the browser, not white.
+        contents.on("dom-ready", () => {
+            if (isBlank(contents.getURL())) {
+                contents.insertCSS("html { background: #060a12; }");
+            }
+        });
+        contents.on("did-navigate-in-page", (event, link, isMainFrame) => {
+            if (isMainFrame) {
+                tab.url = link;
+                this.sendTabs();
+            }
+        });
+        contents.on("before-input-event", (event, input) => this.onKey(event, input));
+
+        // The page's own scripts read the agent too (navigator.userAgent), so the tab takes the one its next page's
+        // site gets.
+        contents.on("did-start-navigation", (event, link, isInPlace, isMainFrame) => {
+            if (isMainFrame && !isInPlace) {
+                contents.setUserAgent(this.agentFor(link));
+            }
+        });
+
+        contents.on("new-window", (event, link) => {
+            event.preventDefault();
+            this.route(link, tab);
+        });
+
+        // Logging out on the site would end the bot's game session too: the browser closes instead.
+        contents.on("will-navigate", (event, link) => {
+            if (this.launch && isLogout(link)) {
+                event.preventDefault();
+                this.window.close();
+            }
+        });
+
+        // A crashed page comes back by itself. Not by restarting the program: the launch request is gone by then.
+        contents.on("render-process-gone", (event, detailed) => {
+            if (detailed.reason === "crashed" && !contents.isDestroyed()) {
+                contents.reload();
+            }
+        });
+
+        contents.setUserAgent(this.agentFor(url));
+        contents.loadURL(url);
+        this.select(tab);
+        return tab;
+    }
+
+    // The site's links open the way the official client opens them: the game, the board, the shop and the
+    // settings pages in a tab of their own, anything off DarkOrbit in the system browser. Every tab shares the
+    // session (the dosid) and the proxy.
+    route(link, from) {
+        let target;
+        try {
+            target = new URL(link);
+        } catch (err) {
+            return;
+        }
+
+        const host = target.host.split(".");
+        const action = target.search.split("&")[0];
+        if (host[1] === "darkorbit") {
+            if (isLogout(link)) {
+                this.window.close();
+            } else if (action === "?action=internalMapRevolution") {
+                // One game per browser: a second one would be a second connection on the same account.
+                const game = this.tabs.find(t => isGame(t.url));
+                game ? this.select(game) : this.openTab(link);
+            } else if (host[0].search("board") !== -1 || action === "?action=portal.redirectToBoard"
+                || action === "?action=internalPaymentProxy" || target.pathname.split("/")[1] === "p") {
+                this.openTab(link);
             } else {
-                if (this.arg.url) {
-                    let baseUrl = new URL(this.arg.url).origin;
-                    let cookie = { url: baseUrl, name: 'dosid', value: this.arg.dosid };
-                    window.webContents.session.cookies.set(cookie);
-                    window.loadURL(this.arg.url, { userAgent: this.useragent });
-
-                    delete this.arg.url
-                } else {
-                    dialog.showErrorBox("Load SID", `You also need the url parameter to be able to load the sid`);
-                    window.loadURL(`https://www.darkorbit.com/`, { userAgent: this.useragent });
-                }
+                from.view.webContents.loadURL(link);
             }
+        } else if (host[1] === "bpsecure") {
+            this.openTab(link);
+        } else if (target.protocol === "https:" || target.protocol === "http:") {
+            shell.openExternal(link);
+        }
+    }
 
-            delete this.arg.dosid;
-        } else if (this.arg.url) {
-            window.loadURL(this.arg.url, { userAgent: this.useragent });
-        } else if (url) {
-            window.loadURL(url, { userAgent: this.useragent });
+    // "Open link in new tab": any web link, but still one game and no logout, as for the site's own links.
+    openLinkInTab(link) {
+        if (isLogout(link)) {
+            return;
+        }
+
+        const game = isGame(link) && this.tabs.find(t => isGame(t.url));
+        game ? this.select(game) : this.openTab(link);
+    }
+
+    // The game's language from the right-click menu: kept for the next start, and the page it was picked on is loaded
+    // again with "lang" in its address.
+    setGameLanguage(code, contents) {
+        if (!gameLanguage.isKnown(code)) {
+            return;
+        }
+
+        this.language = code;
+        const backup = settings.getSync();
+        backup.Settings.GameLanguage = code;
+        settings.setSync(backup);
+
+        if (!contents.isDestroyed() && contents.getURL()) {
+            contents.loadURL(gameLanguage.withLanguage(contents.getURL(), code));
+        }
+    }
+
+    // The strip's + and Ctrl+T: an empty tab with the address bar ready to type in, as in Chrome.
+    newTab() {
+        this.openTab(BLANK);
+        this.focusAddress();
+    }
+
+    // The address bar's back, forward, reload and stop, on the tab being looked at.
+    navigate(action) {
+        const contents = this.active && this.active.view.webContents;
+        if (!contents || contents.isDestroyed()) {
+            return;
+        }
+
+        if (action === "back" && contents.canGoBack()) {
+            contents.goBack();
+        } else if (action === "forward" && contents.canGoForward()) {
+            contents.goForward();
+        } else if (action === "reload") {
+            contents.reload();
+        } else if (action === "stop") {
+            contents.stop();
+        }
+    }
+
+    // An address typed into the bar opens in the tab being looked at; anything that isn't one is searched for. The
+    // rules of the site's own links still hold: no logout (it would end the bot's session) and one game.
+    go(text) {
+        const link = addressOf(text);
+        if (!link || !this.active || (this.launch && isLogout(link))) {
+            return;
+        }
+
+        const game = isGame(link) && this.tabs.find(t => t !== this.active && isGame(t.url));
+        if (game) {
+            this.select(game);
+            return;
+        }
+
+        const contents = this.active.view.webContents;
+        contents.loadURL(link);
+        contents.focus();
+    }
+
+    // The switch at the end of the address bar: whether the game's sites get the BigPoint client's agent. Every
+    // request from now on gets the new one; the pages already open keep the one their scripts read until they are
+    // loaded again.
+    setBigpointAgent(on) {
+        this.bigpointAgent = on;
+        for (const tab of this.tabs) {
+            if (!tab.view.webContents.isDestroyed()) {
+                tab.view.webContents.setUserAgent(this.agentFor(tab.url));
+            }
+        }
+
+        this.sendTabs();
+    }
+
+    agentFor(link) {
+        return this.bigpointAgent && isBigpoint(link) ? this.useragent : CHROME_AGENT;
+    }
+
+    // A tab dragged along the strip lands at this place among the tabs.
+    moveTab(tab, index) {
+        const from = this.tabs.indexOf(tab);
+        const to = Math.max(0, Math.min(index, this.tabs.length - 1));
+        if (from < 0 || from === to) {
+            this.sendTabs();
+            return;
+        }
+
+        this.tabs.splice(from, 1);
+        this.tabs.splice(to, 0, tab);
+        this.sendTabs();
+    }
+
+    // Right click on a tab in the strip.
+    tabMenu(tab) {
+        if (this.window.isDestroyed()) {
+            return;
+        }
+
+        const contents = tab.view.webContents;
+        Menu.buildFromTemplate([
+            { label: "Reload", accelerator: "CmdOrCtrl+F5", click: () => contents.reload() },
+            // A copy of the game would be a second connection on the same account.
+            { label: "Duplicate", enabled: !isGame(tab.url), click: () => this.openTab(contents.getURL() || tab.url) },
+            { type: "separator" },
+            { label: "Close tab", accelerator: "CmdOrCtrl+W", click: () => this.closeTab(tab) },
+            {
+                label: "Close other tabs",
+                enabled: this.tabs.length > 1,
+                click: () => this.tabs.filter(t => t !== tab).forEach(t => this.closeTab(t))
+            }
+        ]).popup({ window: this.window });
+    }
+
+    // The site sends a session it doesn't take back to its home page with a loginError; say so once, so it
+    // isn't mistaken for the browser forgetting the login.
+    checkSession(link) {
+        if (!this.launch || this.sessionWarned) {
+            return;
+        }
+
+        let code;
+        try {
+            code = new URL(link).searchParams.get("loginError");
+        } catch (err) {
+            return;
+        }
+
+        if (code) {
+            this.sessionWarned = true;
+            dialog.showMessageBox(this.window, {
+                type: "warning",
+                title: TITLE,
+                message: `The site did not accept the bot's session (loginError=${code}).`,
+                detail: "Log the bot in again, then open the browser from the bot once more."
+            });
+        }
+    }
+
+    select(tab) {
+        if (this.window.isDestroyed()) {
+            return;
+        }
+
+        this.active = tab;
+        this.window.setBrowserView(tab.view);
+        this.layout();
+        tab.view.webContents.focus();
+        this.sendTabs();
+    }
+
+    closeTab(tab) {
+        const index = this.tabs.indexOf(tab);
+        if (index < 0) {
+            return;
+        }
+
+        this.tabs.splice(index, 1);
+        if (this.tabs.length === 0) {
+            this.window.close();
+            return;
+        }
+
+        if (tab === this.active) {
+            this.select(this.tabs[Math.min(index, this.tabs.length - 1)]);
         } else {
-            window.loadURL(`https://www.darkorbit.com/`, { userAgent: this.useragent });
+            this.sendTabs();
         }
 
-        tools.settingsWindow(window, type);
+        if (typeof tab.view.destroy === "function") {
+            tab.view.destroy();
+        } else if (!tab.view.webContents.isDestroyed()) {
+            tab.view.webContents.destroy();
+        }
+    }
 
-        window.webContents.on('before-input-event', (event, input) => {
-            let focus = () => BrowserWindow.getFocusedWindow();
+    layout() {
+        if (!this.active || this.window.isDestroyed()) {
+            return;
+        }
 
-            if (!focus()) {
-                return;
-            }
+        const [width, height] = this.window.getContentSize();
+        const top = this.window.isFullScreen() ? 0 : BAR_HEIGHT;
+        this.active.view.setBounds({ x: 0, y: top, width, height: Math.max(0, height - top) });
+    }
 
-            if (this.arg.dev && input.control && input.shift && input.code === "KeyI" && new URL(focus().webContents.getURL()).search === "?action=internalMapRevolution") {
-                event.preventDefault();
-                focus().webContents.toggleDevTools();
-            }
-            if (input.control && input.code === "F5") {
-                event.preventDefault();
-                focus().reload();
-            }
-            if (input.control && input.code === "Numpad0") {
-                event.preventDefault();
-                focus().webContents.zoomLevel = 0;
-            }
-            if (input.control && input.key === "+") {
-                event.preventDefault();
-                focus().webContents.zoomLevel += 0.5;
-            }
-            if (input.control && input.key === "-") {
-                event.preventDefault();
-                focus().webContents.zoomLevel -= 0.5;
-            }
-        })
+    sendTabs() {
+        if (this.window.isDestroyed()) {
+            return;
+        }
 
-        window.on("close", (closeWin) => {
-            if (this.arg.dev) {
-                closeWin.sender.webContents.debugger.detach();
-            }
-        })
-
-        window.on("closed", () => {
-            this.autoclose();
-        })
-
-        let client = this;
-        window.webContents.on('new-window', async function(e, url) {
-            if (type === "game" || type === "shop") {
-                return;
-            }
-            e.preventDefault();
-            if (new URL(url).search === "?action=internalMapRevolution") {
-                client.createWindow("game", url);
-            } else if (new URL(url).host.split(".")[1] === "darkorbit") {
-                if (new URL(url).host.split(".")[0].search("board") !== -1 || new URL(url).search === "?action=portal.redirectToBoard") {
-                    client.createWindow("board", url);
-                } else if (new URL(url).search.split("&")[0] === "?action=internalPaymentProxy") {
-                    client.createWindow("shop", url);
-                } else {
-                    if (new URL(url).search.split("&")[0] === "?action=externalLogout") {
-                        if (settings.getSync().Settings.PreventCloseSessionWindow) {
-                            return window.loadURL(`https://www.darkorbit.com/`, { userAgent: this.useragent });
-                        } else {
-                            return window.close();
-                        }
-                    }else if (new URL(url).pathname.split("/")[1] === "p"){
-                        return client.createWindow("board", url);
-                    } else if (new URL(url).host.split(".")[1] === "darkorbit") {
-                        return window.loadURL(url, { userAgent: client.useragent });
-                    }
-                    client.createWindow("client", url);
-                }
-            } else if (new URL(url).host.split(".")[1] === "bpsecure") {
-                client.createWindow("config", url);
-            } else {
-                require('open')(url);
-                return;
-            }
+        const contents = this.active && this.active.view.webContents;
+        const page = contents && !contents.isDestroyed() ? contents : null;
+        this.window.webContents.send("ohwc-tabs", {
+            tabs: this.tabs.map(tab => ({
+                id: tab.id,
+                title: isBlank(tab.url) ? "New tab" : tab.title || hostOf(tab.url),
+                loading: tab.loading,
+                active: tab === this.active
+            })),
+            nav: page && {
+                url: isBlank(this.active.url) ? "" : page.getURL() || this.active.url,
+                canGoBack: page.canGoBack(),
+                canGoForward: page.canGoForward(),
+                loading: this.active.loading
+            },
+            bigpointAgent: this.bigpointAgent
         });
-
-        window.webContents.on('render-process-gone', function(event, detailed) {
-            if (detailed.reason == "crashed") {
-                this.core.app.relaunch();
-                this.core.app.exit(0);
-            }
-        });
-
-        return window;
     }
 
-    setCustomLoad() {
-        if (!this.arg.dev || this.arg.api) {
+    // Ctrl+L, Alt+D and F6 go to the address bar, as in Chrome.
+    focusAddress() {
+        if (this.window.isDestroyed()) {
             return;
         }
 
-        let backup = settings.getSync();
-        let customLoad = backup.DarkDev.CustomLoad;
-
-        let windows = BrowserWindow.getAllWindows();
-
-        for (let win of windows) {
-            if (win.webContents.getURL().split(":")[0] === "file") {
-                return;
-            }
-
-            let statusDevTools = win.webContents.isDevToolsOpened();
-            if (!statusDevTools) {
-                win.webContents.openDevTools();
-            }
-
-            if (!win.webContents.debugger.isAttached()) {
-                win.webContents.debugger.attach("1.1");
-            }
-
-            if (!customLoad.enable) {
-                win.webContents.debugger.sendCommand("Fetch.enable", { patterns: [] });
-                win.webContents.debugger.removeAllListeners("message");
-                if (!statusDevTools) {
-                    win.webContents.closeDevTools();
-                }
-                return;
-            }
-
-            let patterns = [];
-
-            for (let id in customLoad.list) {
-                if (customLoad.list[id].enable) {
-                    patterns.push({ urlPattern: customLoad.list[id].match });
-                }
-            }
-
-            win.webContents.debugger.sendCommand("Fetch.enable", { patterns });
-
-            win.webContents.debugger.removeAllListeners("message");
-
-            win.webContents.debugger.on("message", async (event, method, params) => {
-                if (method !== "Fetch.requestPaused") {
-                    return;
-                }
-
-                for (let id in customLoad.list) {
-                    if (!customLoad.list[id].enable) {
-                        continue;
-                    }
-
-                    let pattern = customLoad.list[id].match.replaceAll("/", "\\/");
-                    pattern = pattern.replaceAll(".", "\\.");
-                    pattern = pattern.replaceAll("*", ".*");
-                    pattern = pattern.replace(/[+?^${}()|]/g, '\\$&');
-
-                    let check = new RegExp(pattern).test(params.request.url);
-                    if (check) {
-                        let body;
-
-                        if (customLoad.list[id].LocalFileEnable) {
-                            body = fs.readFileSync(path.normalize(customLoad.list[id].LocalFile), { encoding: "base64" });
-                        } else {
-                            body = await tools.getBase64(customLoad.list[id].actionUrl);
-                        }
-
-                        win.webContents.debugger.sendCommand("Fetch.fulfillRequest", {
-                            responseCode: 200,
-                            requestId: params.requestId,
-                            body
-                        });
-
-                        return;
-                    }
-                }
-                dialog.showErrorBox("Injecting custom load", `Error when injecting custom load in the url: ${params.request.url}`);
-                win.webContents.debugger.sendCommand("Fetch.continueRequest", { requestId: params.requestId });
-            })
-        }
+        this.window.webContents.focus();
+        this.window.webContents.send("ohwc-address");
     }
 
-    setCustomJs() {
-        if (!this.arg.dev || this.arg.api) {
+    // Keys work on the tab being looked at, wherever the focus is.
+    onKey(event, input) {
+        if (input.type !== "keyDown" || !this.active) {
             return;
         }
 
-        let windows = BrowserWindow.getAllWindows();
-
-        for (let win of windows) {
-            if (win.webContents.getURL().split(":")[0] === "file") {
-                return;
-            }
-
-            win.webContents.on("dom-ready", () => {
-                if (settings.getSync().DarkDev.CustomJs.enable) {
-                    win.webContents.send("customJs", settings.getSync().DarkDev.CustomJs);
-                }
-            })
-        }
-    }
-
-    setCustomCss() {
-        if (!this.arg.dev || this.arg.api) {
+        const contents = this.active.view.webContents;
+        if (input.control && input.code === "F5") {
+            contents.reload();
+        } else if (input.control && input.code === "Numpad0") {
+            contents.zoomLevel = 0;
+        } else if (input.control && input.key === "+") {
+            contents.zoomLevel += 0.5;
+        } else if (input.control && input.key === "-") {
+            contents.zoomLevel -= 0.5;
+        } else if (input.control && input.code === "KeyT") {
+            this.newTab();
+        } else if (input.control && input.code === "KeyW") {
+            this.closeTab(this.active);
+        } else if (input.control && input.code === "Tab") {
+            const step = input.shift ? this.tabs.length - 1 : 1;
+            this.select(this.tabs[(this.tabs.indexOf(this.active) + step) % this.tabs.length]);
+        } else if (input.code === "F11") {
+            this.window.setFullScreen(!this.window.isFullScreen());
+        } else if (input.code === "F12" || (input.control && input.shift && input.code === "KeyI")) {
+            toggleDevTools(contents);
+        } else if (input.alt && input.code === "ArrowLeft") {
+            this.navigate("back");
+        } else if (input.alt && input.code === "ArrowRight") {
+            this.navigate("forward");
+        } else if ((input.control && input.code === "KeyL") || (input.alt && input.code === "KeyD") || input.code === "F6") {
+            this.focusAddress();
+        } else {
             return;
         }
 
-        let windows = BrowserWindow.getAllWindows();
+        event.preventDefault();
+    }
+}
 
-        for (let win of windows) {
-            if (win.webContents.getURL().split(":")[0] === "file") {
-                return;
-            }
+function isBlank(link) {
+    return link === BLANK;
+}
 
-            win.webContents.on("dom-ready", () => {
-                if (settings.getSync().DarkDev.CustomCss.enable) {
-                    win.webContents.send("customCss", settings.getSync().DarkDev.CustomCss);
-                }
-            })
+function isLogout(link) {
+    try {
+        const target = new URL(link);
+        return target.host.split(".")[1] === "darkorbit" && target.search.split("&")[0] === "?action=externalLogout";
+    } catch (err) {
+        return false;
+    }
+}
+
+function isBigpoint(link) {
+    try {
+        const host = new URL(link).hostname;
+        return BIGPOINT_DOMAINS.some(domain => host === domain || host.endsWith(`.${domain}`));
+    } catch (err) {
+        return false;
+    }
+}
+
+function isGame(link) {
+    try {
+        return new URL(link).search.split("&")[0] === "?action=internalMapRevolution";
+    } catch (err) {
+        return false;
+    }
+}
+
+// A tab is a BrowserView, which has no room of its own for docked developer tools: they open in a window.
+function toggleDevTools(contents) {
+    if (contents.isDevToolsOpened()) {
+        contents.closeDevTools();
+    } else {
+        contents.openDevTools({ mode: "detach" });
+    }
+}
+
+function inspect(contents, x, y) {
+    if (!contents.isDevToolsOpened()) {
+        contents.openDevTools({ mode: "detach" });
+    }
+
+    contents.inspectElement(x, y);
+}
+
+// What was typed into the address bar as a web address: one with its scheme as it is, a bare host ("darkorbit.com",
+// "tr5.darkorbit.com/indexInternal.es") on https as Chrome does, anything else as a search.
+function addressOf(text) {
+    const typed = text.trim();
+    if (!typed) {
+        return null;
+    }
+
+    let candidate = null;
+    if (/^https?:\/\//i.test(typed)) {
+        candidate = typed;
+    } else if (!/\s/.test(typed) && /^(localhost|[^/?#:]+\.[^/?#:]+)(:\d+)?([/?#]|$)/i.test(typed)) {
+        candidate = `https://${typed}`;
+    }
+
+    if (candidate) {
+        try {
+            return new URL(candidate).toString();
+        } catch (err) {
+            return null;
         }
     }
 
-    autoclose() {
-        if (this.arg.api) {
-            return;
-        }
-        if (settings.getSync().autoClose) {
-            let allWin = BrowserWindow.getAllWindows();
-            if (allWin.length < 2) {
-                allWin.forEach((win) => {
-                    win.destroy();
-                })
-                this.core.app.quit();
-            }
-        }
-    }
+    return `https://www.google.com/search?q=${encodeURIComponent(typed)}`;
+}
 
-    rebuildTrayMenu() {
-        this.tray.setContextMenu(this.menuTray);
+function hostOf(link) {
+    try {
+        return new URL(link).host;
+    } catch (err) {
+        return "";
     }
 }
 

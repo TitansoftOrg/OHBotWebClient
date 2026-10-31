@@ -1,0 +1,259 @@
+/* Orbit Helper's own palette (the bot's App.axaml: Space* brushes, accent #3DD6F5), so the browser reads as part of it. */
+html, body {
+    margin: 0;
+    height: 100%;
+    overflow: hidden;
+    background: #060a12;
+    font: 12px "Segoe UI", sans-serif;
+    color: #7c8ca6;
+    user-select: none;
+}
+
+/* BAR_HEIGHT in client.js is this strip's height and the toolbar's together (32 + 36). */
+#tabbar {
+    display: flex;
+    align-items: flex-end;
+    height: 32px;
+    padding: 4px 4px 0;
+    box-sizing: border-box;
+    border-bottom: 1px solid rgba(61, 214, 245, 0.45);
+}
+
+/* As wide as its tabs, so the + sits right after the last one; the tabs shrink once the strip is full. */
+#tabs {
+    display: flex;
+    flex: 0 1 auto;
+    min-width: 0;
+    height: 100%;
+    gap: 2px;
+}
+
+#newTab {
+    align-self: center;
+    width: 24px;
+    height: 24px;
+    margin: 0 0 1px 4px;
+    color: #7c8ca6;
+}
+
+#newTab:hover {
+    color: #e7f1f8;
+}
+
+.tab {
+    display: flex;
+    align-items: center;
+    flex: 0 1 200px;
+    width: 200px;
+    min-width: 60px;
+    padding: 0 4px 0 10px;
+    border-radius: 4px 4px 0 0;
+    background: #0f1a2c;
+    cursor: default;
+}
+
+.tab:hover {
+    background: #16233b;
+}
+
+.tab.active {
+    background: #1b3b47;
+    color: #e7f1f8;
+    box-shadow: inset 0 2px 0 #3dd6f5;
+}
+
+.title {
+    flex: 1;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+
+.tab.loading .title::before {
+    content: "";
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    margin-right: 6px;
+    border: 2px solid #3dd6f5;
+    border-right-color: transparent;
+    border-radius: 50%;
+    vertical-align: -1px;
+    animation: spin 0.8s linear infinite;
+}
+
+@keyframes spin {
+    to { transform: rotate(360deg); }
+}
+
+.close {
+    width: 18px;
+    height: 18px;
+    margin-left: 4px;
+    padding: 0;
+    border: 0;
+    border-radius: 3px;
+    background: transparent;
+    color: inherit;
+    font: 14px/18px sans-serif;
+}
+
+/* The bot's delete-button red. */
+.close:hover {
+    background: #5c1a24;
+    color: #ffc2c2;
+}
+
+/* A tab dragged along the strip (bar.js): the others slide out of its way and it slides into its place when dropped.
+   The duration is SLIDE_MS in bar.js. */
+#tabs.reordering .tab {
+    position: relative;
+    transition: transform 150ms ease;
+}
+
+#tabs.reordering .tab.dragging {
+    transition: none;
+}
+
+.tab.lifted {
+    z-index: 1;
+    box-shadow: inset 0 2px 0 #3dd6f5, 0 0 8px rgba(0, 0, 0, 0.6);
+}
+
+/* The address bar under the tabs: back, forward, reload and the address, with the user agent switch at its end. */
+#toolbar {
+    display: flex;
+    align-items: center;
+    height: 36px;
+    padding: 0 6px;
+    box-sizing: border-box;
+    gap: 2px;
+    background: #0f1a2c;
+}
+
+.nav {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: #e7f1f8;
+}
+
+.nav svg {
+    width: 18px;
+    height: 18px;
+    fill: currentColor;
+}
+
+.nav:hover:not(:disabled) {
+    background: #16233b;
+}
+
+.nav:disabled {
+    color: #7c8ca6;
+    opacity: 0.45;
+}
+
+#reload .stop,
+#reload.loading .reload {
+    display: none;
+}
+
+#reload.loading .stop {
+    display: block;
+}
+
+#address {
+    position: relative;
+    display: flex;
+    align-items: center;
+    flex: 1;
+    min-width: 0;
+    height: 28px;
+    margin-left: 6px;
+    padding: 0 3px 0 14px;
+    box-sizing: border-box;
+    border: 1px solid transparent;
+    border-radius: 14px;
+    background: #060a12;
+}
+
+#address:hover {
+    background: #0b1220;
+}
+
+#address:focus-within {
+    border-color: #3dd6f5;
+    background: #060a12;
+}
+
+#url {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    padding: 0;
+    border: 0;
+    outline: 0;
+    background: transparent;
+    color: #e7f1f8;
+    font: 13px "Segoe UI", sans-serif;
+    user-select: text;
+}
+
+/* Not being typed in, the field's own text is hidden under the coloured copy. */
+#url:not(:focus) {
+    color: transparent;
+}
+
+#url:focus ~ #urlView {
+    display: none;
+}
+
+#urlView {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 14px;
+    right: 44px;
+    overflow: hidden;
+    color: #7c8ca6;
+    font: 13px/26px "Segoe UI", sans-serif;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    pointer-events: none;
+}
+
+#urlView .host {
+    color: #e7f1f8;
+}
+
+/* Pressed (the default on every start): the BigPoint client's user agent. */
+#agent {
+    flex: none;
+    height: 22px;
+    min-width: 34px;
+    margin-left: 6px;
+    padding: 0 6px;
+    border: 1px solid rgba(124, 140, 166, 0.45);
+    border-radius: 11px;
+    background: transparent;
+    color: #7c8ca6;
+    font: 600 10px "Segoe UI", sans-serif;
+    letter-spacing: 0.5px;
+}
+
+#agent:hover {
+    background: #16233b;
+}
+
+#agent.on {
+    border-color: #3dd6f5;
+    background: #1b3b47;
+    color: #3dd6f5;
+}
