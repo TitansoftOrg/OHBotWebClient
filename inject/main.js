@@ -1,12 +1,14 @@
-// The page's loading bar, and the functions a current Chrome has and the engine hasn't (polyfills.js); nothing
-// else is injected into the site.
+// The page's loading bar, the functions a current Chrome has and the engine hasn't (polyfills.js) and the CSS it
+// can't read, rebuilt (cssCompat.js: cascade layers, container queries, @property); nothing else is injected.
 const { webFrame } = require("electron");
 const nprogress = require("../libs/nprogress/nprogress");
 const nprogressCss = require("../libs/nprogress/nprogressCss.js");
 const polyfills = require("./polyfills");
+const cssCompat = require("./cssCompat");
 
 // Run in the page's own world: called here, it runs before the page's first script.
 webFrame.executeJavaScript(`(${polyfills.toString()})();`);
+cssCompat.start();
 
 function injectCss(data) {
     const style = document.createElement("style");

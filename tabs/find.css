@@ -1,0 +1,87 @@
+/* The tab strip's palette (bar.css). FIND_WIDTH and FIND_HEIGHT in client.js are this view's size. */
+html, body {
+    margin: 0;
+    height: 100%;
+    overflow: hidden;
+    background: #0f1a2c;
+    font: 13px "Segoe UI", sans-serif;
+    color: #e7f1f8;
+    user-select: none;
+}
+
+#box {
+    display: flex;
+    align-items: center;
+    height: 100%;
+    padding: 0 6px 0 12px;
+    box-sizing: border-box;
+    border: 1px solid rgba(61, 214, 245, 0.45);
+    border-top: 0;
+    gap: 2px;
+}
+
+#text {
+    flex: 1;
+    min-width: 0;
+    height: 26px;
+    padding: 0;
+    border: 0;
+    outline: 0;
+    background: transparent;
+    color: #e7f1f8;
+    font: 13px "Segoe UI", sans-serif;
+    user-select: text;
+}
+
+#text::placeholder {
+    color: #7c8ca6;
+}
+
+#count {
+    flex: none;
+    padding: 0 8px;
+    color: #7c8ca6;
+    font-size: 12px;
+}
+
+/* Nothing found: the bot's delete-button red, as Chrome tints its field. */
+#count.none {
+    color: #ff8a8a;
+}
+
+.line {
+    flex: none;
+    width: 1px;
+    height: 20px;
+    margin: 0 4px;
+    background: rgba(124, 140, 166, 0.45);
+}
+
+button {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: #e7f1f8;
+}
+
+button svg {
+    width: 18px;
+    height: 18px;
+    fill: currentColor;
+}
+
+button:hover:not(:disabled) {
+    background: #16233b;
+}
+
+button:disabled {
+    color: #7c8ca6;
+    opacity: 0.45;
+}

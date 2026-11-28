@@ -1,0 +1,16 @@
+{
+    "openVideoInNewTab": "Abrir video en una pestaña nueva",
+    "saveVideoAs": "Guardar video como...",
+    "copyVideoAddress": "Copiar dirección del video",
+    "addToDictionary": "Agregar al diccionario",
+    "saveFailed": "No se pudo guardar la página: {0}",
+    "sessionRejected": "El sitio no aceptó la sesión del bot (loginError={0}).",
+    "launchUnreadable": "No se pudo leer la solicitud de inicio.",
+    "bookmarkThisTab": "Agregar esta pestaña a favoritos",
+    "removeBookmark": "Quitar favorito",
+    "showBookmarksBar": "Mostrar barra de favoritos",
+    "openInNewTab": "Abrir en una pestaña nueva",
+    "deleteBookmarkConfirm": "¿Borrar el favorito \"{0}\"?",
+    "cancel": "Cancelar",
+    "bookmarksEmpty": "Para acceder rápidamente, coloca tus favoritos aquí, en la barra de favoritos."
+}

@@ -3,6 +3,7 @@ const path = require("path");
 const fs = require("fs");
 const settings = require("electron-settings");
 const defaultSettings = require("./defaultSettings.json");
+const i18n = require("./i18n");
 
 class Core {
     constructor(launch) {
@@ -24,6 +25,9 @@ class Core {
                 this.app.disableHardwareAcceleration();
             }
 
+            // The browser language picked from the logo's menu, for Chromium's own texts; only before it starts.
+            i18n.applyToChromium();
+
             Menu.setApplicationMenu(Menu.buildFromTemplate([{ label: "File", submenu: [{ role: "reload" }, { role: "close" }] }]));
 
             await this.app.whenReady();
@@ -40,15 +44,17 @@ class Core {
         })();
     }
 
-    // The setup ships the Windows Flash plugin only (resources/flash); a source checkout keeps it in ./flash.
+    // The package ships its platform's Flash plugin (resources/flash): the Windows dll, or since 2026-11-22 the
+    // Linux .so in the AppImage. A source checkout keeps it in ./flash.
     ppapi() {
-        if (process.platform !== "win32") {
+        const plugin = { win32: "pepflashplayer.dll", linux: "libpepflashplayer.so" }[process.platform];
+        if (!plugin) {
             return;
         }
 
-        this.ppapi_flash_path = path.join(this.app.getAppPath(), "../flash/pepflashplayer.dll");
+        this.ppapi_flash_path = path.join(this.app.getAppPath(), "../flash/" + plugin);
         if (!fs.existsSync(this.ppapi_flash_path)) {
-            this.ppapi_flash_path = path.join(this.app.getAppPath(), "./flash/pepflashplayer.dll");
+            this.ppapi_flash_path = path.join(this.app.getAppPath(), "./flash/" + plugin);
         }
 
         this.app.commandLine.appendSwitch("ppapi-flash-path", this.ppapi_flash_path);

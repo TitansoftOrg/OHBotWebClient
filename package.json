@@ -1,6 +1,6 @@
 {
     "name": "oh-bot-web-client",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "description": "OH Bot Web Client: a Flash browser for DarkOrbit that Orbit Helper opens on the bot's own session. A modified fork of kaiserdj/Darkorbit-client.",
     "main": "index.js",
     "repository": {
@@ -20,20 +20,19 @@
         "electron-builder": "^24.4.0"
     },
     "dependencies": {
-        "electron-context-menu": "^3.6.1",
         "electron-settings": "^4.0.2"
     },
     "build": {
         "appId": "com.orbithelper.webclient",
         "productName": "OH Bot Web Client",
-        "extraResources": [
-            "./flash/pepflashplayer.dll"
-        ],
         "directories": {
             "buildResources": "assets",
             "output": "dist"
         },
         "win": {
+            "extraResources": [
+                "./flash/pepflashplayer.dll"
+            ],
             "target": [
                 {
                     "target": "nsis",
@@ -42,6 +41,21 @@
                     ]
                 }
             ]
+        },
+        "linux": {
+            "extraResources": [
+                "./flash/libpepflashplayer.so"
+            ],
+            "target": [
+                {
+                    "target": "AppImage",
+                    "arch": [
+                        "x64"
+                    ]
+                }
+            ],
+            "category": "Game",
+            "artifactName": "OH-Bot-Web-Client-${version}.${ext}"
         },
         "nsis": {
             "oneClick": true,

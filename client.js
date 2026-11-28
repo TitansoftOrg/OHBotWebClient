@@ -1,8 +1,10 @@
-const { app, BrowserView, BrowserWindow, dialog, ipcMain, Menu, session, shell } = require("electron");
+const { app, BrowserView, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, session, shell } = require("electron");
 const path = require("path");
 const settings = require("electron-settings");
 
+const bookmarks = require("./bookmarks");
 const gameLanguage = require("./gameLanguage");
+const i18n = require("./i18n");
 const startSocksBridge = require("./socksBridge");
 const tools = require("./tools");
 const getUserAgent = require("./useragent");
@@ -12,11 +14,29 @@ const TITLE = "OH Bot Web Client";
 // A wrong proxy password makes Chromium ask again and again; past this many tries the request fails instead.
 const MAX_PROXY_LOGINS = 3;
 
-// The tab strip and the address bar over the pages (tabs/bar.html). In full screen the page gets the whole window.
+// The tab strip and the address bar over the pages (tabs/bar.html), and the bookmarks bar under them while it is shown.
+// In full screen the page gets the whole window.
 const BAR_HEIGHT = 68;
+const BOOKMARKS_HEIGHT = 28;
 
-// What a new tab opens.
+// Site icons (tabs and bookmarks): fetched by the main process on the page's session, so they go through the bot's
+// proxy as the page does, and handed to the strip as data: images. A bigger file is no icon.
+const ICON_MAX_BYTES = 512 * 1024;
+const ICON_TIMEOUT_MS = 15000;
+const ICON_SIZE = 32;
+const ICON_CACHE = 300;
+
+// An empty page (one a site opens with window.open, before its address).
 const BLANK = "about:blank";
+
+// What the strip's + and Ctrl+T open, as Chrome's new tab page is a Google search. Google answers in the browser's
+// language (the Accept-Language set in the constructor).
+const NEW_TAB = "https://www.google.com/";
+
+// The find box (tabs/find.html): its size, and how far it stays from the window's right edge, as in Chrome.
+const FIND_WIDTH = 380;
+const FIND_HEIGHT = 40;
+const FIND_MARGIN = 16;
 
 // What every page but the game's sites gets, and those too with the address bar's BP switch off: a current Chrome.
 // Not the engine's own version: Chromium 87 (Flash ends with Electron 11) gets Google's old basic page and is turned
@@ -35,8 +55,21 @@ class Client {
             this.active = null;
             this.nextTabId = 1;
 
+            // Find in page: one box for the window, made the first time it is opened, with the text last looked for.
+            this.findView = null;
+            this.findOpen = false;
+            this.findText = "";
+
+            // The bookmarks bar (bookmarks.js) and the site icons fetched this run, by their address.
+            this.bookmarks = bookmarks.read();
+            this.icons = new Map();
+            this.proxyLogin = null;
+
+            // The browser's own language (i18n.js): the one picked from the logo's menu, else the system's.
+            this.t = i18n.translator(i18n.current());
+
             if (launch && launch.error) {
-                dialog.showErrorBox(TITLE, launch.error);
+                dialog.showErrorBox(TITLE, this.t(launch.error));
                 app.quit();
                 return this;
             }
@@ -50,7 +83,7 @@ class Client {
                     await this.useProxy(launch.proxy);
                 } catch (err) {
                     // Never on without it: the site would see the user's own address.
-                    dialog.showErrorBox(TITLE, `The proxy can't be used: ${err.message}`);
+                    dialog.showErrorBox(TITLE, this.t("proxyFailed", err.message));
                     app.quit();
                     return this;
                 }
@@ -58,13 +91,16 @@ class Client {
 
             // The site serves the game page to the official client's agent, so its own sites get it while the
             // address bar's switch is on (every start is); every other site gets a normal Chrome's. Chosen per
-            // request: one page loads from both kinds of site.
+            // request: one page loads from both kinds of site. The sites are asked for the browser's language, as
+            // Chrome asks; a language picked from the logo's menu takes effect on the next request.
             this.useragent = await getUserAgent(this.session);
             this.bigpointAgent = true;
+            this.acceptLanguage = i18n.acceptLanguages(this.t.code);
             this.session.setUserAgent(CHROME_AGENT);
             this.session.webRequest.onBeforeSendHeaders((details, callback) => {
                 const requestHeaders = details.requestHeaders;
                 requestHeaders["User-Agent"] = this.agentFor(details.url);
+                requestHeaders["Accept-Language"] = this.acceptLanguage;
                 callback({ requestHeaders });
             });
 
@@ -75,6 +111,7 @@ class Client {
             app.on("window-all-closed", () => app.quit());
 
             this.createWindow();
+            this.fetchBookmarkIcons();
 
             // The account's start page on the cookie, where the official client lands after its login (29.10.2026
             // capture). The server's root ("/?dosid=") is its logged-out home page whatever the session, so the
@@ -82,8 +119,13 @@ class Client {
             // It opens in the game language last picked here, else in the system's (English when the game hasn't it).
             const saved = settings.getSync().Settings.GameLanguage;
             this.language = gameLanguage.isKnown(saved) ? saved : gameLanguage.fromLocale(app.getLocale());
-            const start = launch ? `${this.origin()}/indexInternal.es?action=internalStart` : "https://www.darkorbit.com/";
-            this.openTab(gameLanguage.withLanguage(start, this.language));
+            // A page the bot asked for (the shop's payment page) opens as it came: its own link carries its language.
+            if (launch && launch.url) {
+                this.openTab(launch.url);
+            } else {
+                const start = launch ? `${this.origin()}/indexInternal.es?action=internalStart` : "https://www.darkorbit.com/";
+                this.openTab(gameLanguage.withLanguage(start, this.language));
+            }
 
             return this;
         })();
@@ -105,6 +147,8 @@ class Client {
 
         await this.session.setProxy({ proxyRules: `${proxy.type}://${proxy.host}:${proxy.port}` });
 
+        // The icon requests (downloadIcon) log in on their own.
+        this.proxyLogin = proxy;
         let tries = 0;
         app.on("login", (event, webContents, details, authInfo, callback) => {
             if (!authInfo.isProxy || !proxy.username || tries >= MAX_PROXY_LOGINS) {
@@ -117,7 +161,9 @@ class Client {
         });
     }
 
-    // One window: the tab strip is the window's own page, every site page is a BrowserView under it.
+    // One window: the tab strip is the window's own page, every site page is a BrowserView under it. It has no frame:
+    // the strip is its title bar, with the logo at its start and minimize, maximize and close at its end, as in
+    // Chrome (tabs/bar.css). The title is still the window's name on the taskbar.
     createWindow() {
         const place = settings.getSync().client;
         this.window = new BrowserWindow({
@@ -125,7 +171,13 @@ class Client {
             height: place.height,
             x: place.x,
             y: place.y,
+            minWidth: 480,
+            minHeight: 320,
+            frame: false,
             title: TITLE,
+            // The installed exe carries icon.ico itself; run from source (npm start) it is electron.exe, whose
+            // Electron icon the taskbar would show. assets/ isn't packed (it is the build's resources folder).
+            icon: app.isPackaged ? undefined : path.join(__dirname, "assets", "icon.ico"),
             backgroundColor: "#060a12",
             webPreferences: {
                 preload: path.join(__dirname, "tabs", "preload.js"),
@@ -145,8 +197,16 @@ class Client {
             this.window.on(name, () => this.layout());
         }
 
+        // The strip's maximize button turns into restore.
+        for (const name of ["maximize", "unmaximize"]) {
+            this.window.on(name, () => this.sendTabs());
+        }
+
         // The page title must not replace the window's.
         this.window.on("page-title-updated", event => event.preventDefault());
+
+        // Another browser (another account's) may have changed the bookmarks meanwhile.
+        this.window.on("focus", () => this.reloadBookmarks());
 
         // Clicking the strip focuses it; the tab keys still work there.
         this.window.webContents.on("before-input-event", (event, input) => this.onKey(event, input));
@@ -157,8 +217,23 @@ class Client {
             }
 
             const tab = this.tabs.find(t => t.id === message.id);
+            const bookmarkId = typeof message.id === "string" && message.id.length <= 32 ? message.id : null;
             if (message.action === "ready") {
+                this.sendTexts();
+                this.sendBookmarks();
                 this.sendTabs();
+            } else if (message.action === "star") {
+                this.toggleStar();
+            } else if (message.action === "starMenu" || message.action === "barMenu") {
+                this.barMenu();
+            } else if (message.action === "openBookmark" && bookmarkId) {
+                this.openBookmark(bookmarkId, message.value === "tab");
+            } else if (message.action === "bookmarkMenu" && bookmarkId) {
+                this.bookmarkMenu(bookmarkId);
+            } else if (message.action === "moreBookmarks" && Array.isArray(message.value) && message.value.length <= 500) {
+                this.moreBookmarks(message.value.filter(id => typeof id === "string"));
+            } else if (message.action === "languageMenu") {
+                this.languageMenu();
             } else if (message.action === "select" && tab) {
                 this.select(tab);
             } else if (message.action === "close" && tab) {
@@ -175,8 +250,130 @@ class Client {
                 this.setBigpointAgent(!this.bigpointAgent);
             } else if (message.action === "new") {
                 this.newTab();
+            } else if (message.action === "minimize") {
+                this.window.minimize();
+            } else if (message.action === "maximize") {
+                this.window.isMaximized() ? this.window.unmaximize() : this.window.maximize();
+            } else if (message.action === "closeWindow") {
+                this.window.close();
             }
         });
+
+        ipcMain.on("ohwc-find", (event, message) => {
+            const box = this.findView && this.findView.webContents;
+            if (this.window.isDestroyed() || !box || box.isDestroyed() || event.sender.id !== box.id || !message) {
+                return;
+            }
+
+            const value = message.value || {};
+            if (message.action === "ready") {
+                this.sendTexts();
+                box.send("ohwc-find-open", this.findText);
+                if (this.findText) {
+                    this.find(this.findText, true, false);
+                }
+            } else if (message.action === "find" && typeof value.text === "string" && value.text.length <= 1024) {
+                this.find(value.text, value.forward !== false, value.next === true);
+                // Searching may move the keyboard to the page; the typing goes on in the box.
+                box.focus();
+            } else if (message.action === "close") {
+                this.closeFind();
+            }
+        });
+    }
+
+    // Ctrl+F: the find box over the tab's page, with the last text picked and looked for again.
+    openFind() {
+        if (this.window.isDestroyed() || !this.active) {
+            return;
+        }
+
+        const created = !this.findView;
+        if (created) {
+            this.findView = new BrowserView({
+                webPreferences: {
+                    preload: path.join(__dirname, "tabs", "findPreload.js"),
+                    partition: "ohwc-bar",
+                    contextIsolation: true,
+                    nodeIntegration: false,
+                    enableRemoteModule: false,
+                    devTools: false
+                }
+            });
+            this.findView.setBackgroundColor("#0f1a2c");
+            this.findView.webContents.on("before-input-event", (event, input) => this.onKey(event, input));
+            // Its "ready" asks for the text, so the first opening needs nothing more.
+            this.findView.webContents.loadFile(path.join(__dirname, "tabs", "find.html"));
+        } else {
+            this.findView.webContents.send("ohwc-find-open", this.findText);
+        }
+
+        if (!this.findOpen) {
+            this.findOpen = true;
+            this.window.addBrowserView(this.findView);
+            this.layout();
+        }
+
+        this.findView.webContents.focus();
+        if (!created && this.findText) {
+            this.find(this.findText, true, false);
+        }
+    }
+
+    // Esc or the box's cross: the page keeps the match it was on picked, as in Chrome.
+    closeFind(focusPage = true) {
+        if (!this.findOpen) {
+            return;
+        }
+
+        this.findOpen = false;
+        if (!this.window.isDestroyed()) {
+            this.window.removeBrowserView(this.findView);
+        }
+
+        const contents = this.active && this.active.view.webContents;
+        if (contents && !contents.isDestroyed()) {
+            contents.stopFindInPage("keepSelection");
+            if (focusPage) {
+                contents.focus();
+            }
+        }
+    }
+
+    // `next`: the same text again, one match on (false: a new text, from its first match). Electron 11's findNext
+    // is true for a new search and false for a follow-up.
+    find(text, forward, next) {
+        const contents = this.active && this.active.view.webContents;
+        if (!contents || contents.isDestroyed()) {
+            return;
+        }
+
+        this.findText = text;
+        if (!text) {
+            contents.stopFindInPage("clearSelection");
+            this.sendFindResult({ ordinal: 0, matches: 0 });
+            return;
+        }
+
+        contents.findInPage(text, { forward, findNext: !next });
+    }
+
+    // F3 and Ctrl+G (with Shift backwards): the next match, the box opened first if it is closed.
+    findAgain(forward) {
+        if (!this.findOpen) {
+            this.openFind();
+        }
+
+        if (this.findText) {
+            this.find(this.findText, forward, true);
+        }
+    }
+
+    sendFindResult(result) {
+        const box = this.findView && this.findView.webContents;
+        if (this.findOpen && box && !box.isDestroyed()) {
+            box.send("ohwc-find-result", result);
+        }
     }
 
     openTab(url) {
@@ -193,7 +390,8 @@ class Client {
         });
         view.setBackgroundColor("#000000");
 
-        const tab = { id: this.nextTabId++, view, title: "", url, loading: true };
+        // icon: the site's icon as a data: image once fetched; iconUrl: the address it is being fetched from.
+        const tab = { id: this.nextTabId++, view, title: "", url, loading: true, icon: null, iconUrl: null };
         this.tabs.push(tab);
 
         const contents = view.webContents;
@@ -205,6 +403,7 @@ class Client {
         }
 
         tools.contextMenu(view, this.window, {
+            texts: () => this.t,
             openTab: link => this.openLinkInTab(link),
             gameLanguage: () => this.language,
             setGameLanguage: code => this.setGameLanguage(code, contents),
@@ -222,13 +421,20 @@ class Client {
         });
         contents.on("did-stop-loading", () => {
             tab.loading = false;
+            // A page that names no icon has the site's /favicon.ico, as in Chrome.
+            if (!tab.iconUrl) {
+                this.useIcon(tab, [faviconOf(contents.getURL() || tab.url)]);
+            }
             this.sendTabs();
         });
         contents.on("did-navigate", (event, link) => {
             tab.url = link;
+            tab.icon = null;
+            tab.iconUrl = null;
             this.checkSession(link);
             this.sendTabs();
         });
+        contents.on("page-favicon-updated", (event, favicons) => this.useIcon(tab, favicons));
         // An empty tab is dark like the rest of the browser, not white.
         contents.on("dom-ready", () => {
             if (isBlank(contents.getURL())) {
@@ -242,6 +448,11 @@ class Client {
             }
         });
         contents.on("before-input-event", (event, input) => this.onKey(event, input));
+        contents.on("found-in-page", (event, result) => {
+            if (tab === this.active) {
+                this.sendFindResult({ ordinal: result.activeMatchOrdinal || 0, matches: result.matches || 0 });
+            }
+        });
 
         // The page's own scripts read the agent too (navigator.userAgent), so the tab takes the one its next page's
         // site gets.
@@ -337,10 +548,61 @@ class Client {
         }
     }
 
-    // The strip's + and Ctrl+T: an empty tab with the address bar ready to type in, as in Chrome.
+    // The strip's + and Ctrl+T: Google, with the address bar ready to type in, as in Chrome.
     newTab() {
-        this.openTab(BLANK);
+        this.openTab(NEW_TAB);
         this.focusAddress();
+    }
+
+    // Right click on the logo at the strip's start: the browser's own language, kept for every account's browser.
+    // The strip, the menus and the find box change at once; Chromium's own texts (form messages, error pages) on the
+    // next start, as they are set before it starts (core.js).
+    languageMenu() {
+        if (this.window.isDestroyed()) {
+            return;
+        }
+
+        const picked = i18n.chosen();
+        const system = i18n.systemLanguage();
+        Menu.buildFromTemplate([
+            { label: this.t("browserLanguage"), enabled: false },
+            { type: "separator" },
+            {
+                label: this.t("systemLanguage", i18n.nameOf(system)),
+                type: "radio",
+                checked: !picked,
+                click: () => this.setLanguage(null)
+            },
+            { type: "separator" },
+            ...i18n.LANGUAGES.map(language => ({
+                label: language.name,
+                type: "radio",
+                checked: language.code === picked,
+                click: () => this.setLanguage(language.code)
+            }))
+        ]).popup({ window: this.window });
+    }
+
+    // null: the system's language again.
+    setLanguage(code) {
+        i18n.choose(code);
+        this.t = i18n.translator(i18n.current());
+        this.acceptLanguage = i18n.acceptLanguages(this.t.code);
+        this.sendTexts();
+        this.sendTabs();
+    }
+
+    // The texts the strip and the find box show, in the browser's language.
+    sendTexts() {
+        const message = { code: this.t.code, texts: this.t.table };
+        if (!this.window.isDestroyed()) {
+            this.window.webContents.send("ohwc-texts", message);
+        }
+
+        const box = this.findView && this.findView.webContents;
+        if (box && !box.isDestroyed()) {
+            box.send("ohwc-find-texts", message);
+        }
     }
 
     // The address bar's back, forward, reload and stop, on the tab being looked at.
@@ -365,7 +627,13 @@ class Client {
     // rules of the site's own links still hold: no logout (it would end the bot's session) and one game.
     go(text) {
         const link = addressOf(text);
-        if (!link || !this.active || (this.launch && isLogout(link))) {
+        if (link) {
+            this.goTo(link);
+        }
+    }
+
+    goTo(link) {
+        if (!this.active || (this.launch && isLogout(link))) {
             return;
         }
 
@@ -378,6 +646,230 @@ class Client {
         const contents = this.active.view.webContents;
         contents.loadURL(link);
         contents.focus();
+    }
+
+    // The address of the page being looked at, as a bookmark keeps it (no session in it); null for no web page.
+    activeLink() {
+        const contents = this.active && this.active.view.webContents;
+        if (!contents || contents.isDestroyed() || isBlank(this.active.url)) {
+            return null;
+        }
+
+        return bookmarks.webLink(contents.getURL() || this.active.url);
+    }
+
+    isStarred(link = this.activeLink()) {
+        return !!link && this.bookmarks.items.some(item => bookmarks.sameLink(item.url, link));
+    }
+
+    // The star in the address bar and Ctrl+D: the page goes to the end of the bookmarks bar, or comes off it if it is
+    // already there.
+    toggleStar() {
+        const link = this.activeLink();
+        if (!link) {
+            return;
+        }
+
+        const tab = this.active;
+        const starred = this.isStarred(link);
+        this.setBookmarks(bookmarks.update(data => {
+            if (starred) {
+                data.items = data.items.filter(item => !bookmarks.sameLink(item.url, link));
+            } else {
+                data.items.push({ id: bookmarks.newId(), title: tab.title || hostOf(link), url: link, icon: tab.icon });
+            }
+        }));
+    }
+
+    // Right click on the bookmarks bar (Ctrl+Shift+B too): hidden, it is shown again from the star's right click.
+    toggleBookmarksBar() {
+        this.setBookmarks(bookmarks.update(data => data.bar = !data.bar));
+    }
+
+    // A click opens the bookmark in the tab being looked at, a middle or Ctrl click in a new one, as in Chrome. Never
+    // over the game: leaving its page would end the game.
+    openBookmark(id, newTab) {
+        const item = this.bookmarks.items.find(b => b.id === id);
+        if (!item) {
+            return;
+        }
+
+        if (newTab || !this.active || isGame(this.active.url)) {
+            this.openLinkInTab(item.url);
+        } else {
+            this.goTo(item.url);
+        }
+    }
+
+    // What the bar's own right click and the star's offer; a bookmark's menu ends with them too.
+    barMenuItems() {
+        return [
+            {
+                label: this.t("bookmarkThisTab"),
+                accelerator: "CmdOrCtrl+D",
+                enabled: !!this.activeLink() && !this.isStarred(),
+                click: () => this.toggleStar()
+            },
+            {
+                label: this.t("showBookmarksBar"),
+                type: "checkbox",
+                checked: this.bookmarks.bar,
+                accelerator: "CmdOrCtrl+Shift+B",
+                click: () => this.toggleBookmarksBar()
+            }
+        ];
+    }
+
+    barMenu() {
+        if (!this.window.isDestroyed()) {
+            Menu.buildFromTemplate(this.barMenuItems()).popup({ window: this.window });
+        }
+    }
+
+    // Right click on a bookmark.
+    bookmarkMenu(id) {
+        const item = this.bookmarks.items.find(b => b.id === id);
+        if (!item || this.window.isDestroyed()) {
+            return;
+        }
+
+        Menu.buildFromTemplate([
+            { label: this.t("openInNewTab"), click: () => this.openBookmark(id, true) },
+            { type: "separator" },
+            { label: this.t("delete"), click: () => this.deleteBookmark(id) },
+            { type: "separator" },
+            ...this.barMenuItems()
+        ]).popup({ window: this.window });
+    }
+
+    // The bookmarks that don't fit on the bar, under its » at the end.
+    moreBookmarks(ids) {
+        const items = ids.map(id => this.bookmarks.items.find(b => b.id === id)).filter(Boolean);
+        if (!items.length || this.window.isDestroyed()) {
+            return;
+        }
+
+        Menu.buildFromTemplate(items.map(item => {
+            const entry = { label: item.title || hostOf(item.url), click: () => this.openBookmark(item.id, false) };
+            const icon = item.icon && nativeImage.createFromDataURL(item.icon);
+            if (icon && !icon.isEmpty()) {
+                entry.icon = icon.resize({ width: 16, height: 16, quality: "best" });
+            }
+            return entry;
+        })).popup({ window: this.window });
+    }
+
+    // Asked first: a deleted bookmark is gone for every profile.
+    deleteBookmark(id) {
+        const item = this.bookmarks.items.find(b => b.id === id);
+        if (!item || this.window.isDestroyed()) {
+            return;
+        }
+
+        dialog.showMessageBox(this.window, {
+            type: "question",
+            title: TITLE,
+            message: this.t("deleteBookmarkConfirm", item.title || hostOf(item.url)),
+            buttons: [this.t("cancel"), this.t("delete")],
+            defaultId: 0,
+            cancelId: 0,
+            noLink: true
+        }).then(result => {
+            if (result.response === 1) {
+                this.setBookmarks(bookmarks.update(data => data.items = data.items.filter(b => b.id !== id)));
+            }
+        });
+    }
+
+    setBookmarks(data) {
+        const barChanged = data.bar !== this.bookmarks.bar;
+        this.bookmarks = data;
+        this.sendBookmarks();
+        this.sendTabs();
+        if (barChanged) {
+            this.layout();
+        }
+    }
+
+    reloadBookmarks() {
+        const data = bookmarks.read();
+        if (JSON.stringify(data) !== JSON.stringify(this.bookmarks)) {
+            this.setBookmarks(data);
+        }
+    }
+
+    sendBookmarks() {
+        if (!this.window.isDestroyed()) {
+            this.window.webContents.send("ohwc-bookmarks", { bar: this.bookmarks.bar, items: this.bookmarks.items });
+        }
+    }
+
+    // A bookmark without an icon (the first start's) gets its site's /favicon.ico; one whose site names another icon
+    // gets that one when the site is visited (fillBookmarkIcons).
+    fetchBookmarkIcons() {
+        for (const item of this.bookmarks.items.filter(b => !b.icon)) {
+            this.fetchIcon(faviconOf(item.url)).then(icon => {
+                if (icon) {
+                    this.setBookmarks(bookmarks.update(data => {
+                        const kept = data.items.find(b => b.id === item.id);
+                        if (kept && !kept.icon) {
+                            kept.icon = icon;
+                        }
+                    }));
+                }
+            });
+        }
+    }
+
+    // A page's icon is its site's bookmarks' too while they have none ("darkorbit.com" is "www.darkorbit.com").
+    fillBookmarkIcons(link, icon) {
+        const site = siteOf(link);
+        const lacking = b => !b.icon && siteOf(b.url) === site;
+        if (site && this.bookmarks.items.some(lacking)) {
+            this.setBookmarks(bookmarks.update(data => data.items.filter(lacking).forEach(b => b.icon = icon)));
+        }
+    }
+
+    // The icon the page names (the first one, as Chrome takes), shown on its tab once it is fetched.
+    useIcon(tab, favicons) {
+        const link = (favicons || []).find(candidate => typeof candidate === "string"
+            && (/^https?:\/\//i.test(candidate) || candidate.startsWith("data:image/")));
+        if (!link || link === tab.iconUrl) {
+            return;
+        }
+
+        tab.iconUrl = link;
+        this.fetchIcon(link).then(icon => {
+            if (tab.iconUrl !== link || !this.tabs.includes(tab)) {
+                return;
+            }
+
+            tab.icon = icon;
+            this.sendTabs();
+            if (icon) {
+                this.fillBookmarkIcons(tab.url, icon);
+            }
+        });
+    }
+
+    // One fetch per address for the run; an icon that couldn't be had is null.
+    fetchIcon(link) {
+        if (!link) {
+            return Promise.resolve(null);
+        }
+
+        if (!this.icons.has(link)) {
+            if (this.icons.size >= ICON_CACHE) {
+                this.icons.clear();
+            }
+
+            const fetched = link.startsWith("data:")
+                ? Promise.resolve(bookmarks.iconOf(link))
+                : downloadIcon(link, this.session, this.proxyLogin);
+            this.icons.set(link, fetched.catch(() => null));
+        }
+
+        return this.icons.get(link);
     }
 
     // The switch at the end of the address bar: whether the game's sites get the BigPoint client's agent. Every
@@ -420,13 +912,13 @@ class Client {
 
         const contents = tab.view.webContents;
         Menu.buildFromTemplate([
-            { label: "Reload", accelerator: "CmdOrCtrl+F5", click: () => contents.reload() },
+            { label: this.t("reload"), accelerator: "CmdOrCtrl+F5", click: () => contents.reload() },
             // A copy of the game would be a second connection on the same account.
-            { label: "Duplicate", enabled: !isGame(tab.url), click: () => this.openTab(contents.getURL() || tab.url) },
+            { label: this.t("duplicate"), enabled: !isGame(tab.url), click: () => this.openTab(contents.getURL() || tab.url) },
             { type: "separator" },
-            { label: "Close tab", accelerator: "CmdOrCtrl+W", click: () => this.closeTab(tab) },
+            { label: this.t("closeTab"), accelerator: "CmdOrCtrl+W", click: () => this.closeTab(tab) },
             {
-                label: "Close other tabs",
+                label: this.t("closeOtherTabs"),
                 enabled: this.tabs.length > 1,
                 click: () => this.tabs.filter(t => t !== tab).forEach(t => this.closeTab(t))
             }
@@ -452,8 +944,8 @@ class Client {
             dialog.showMessageBox(this.window, {
                 type: "warning",
                 title: TITLE,
-                message: `The site did not accept the bot's session (loginError=${code}).`,
-                detail: "Log the bot in again, then open the browser from the bot once more."
+                message: this.t("sessionRejected", code),
+                detail: this.t("sessionRejectedDetail")
             });
         }
     }
@@ -461,6 +953,12 @@ class Client {
     select(tab) {
         if (this.window.isDestroyed()) {
             return;
+        }
+
+        // The box searches the page it was opened on; another tab starts without it, as in Chrome. setBrowserView takes
+        // it off the window as well.
+        if (tab !== this.active) {
+            this.closeFind(false);
         }
 
         this.active = tab;
@@ -501,8 +999,12 @@ class Client {
         }
 
         const [width, height] = this.window.getContentSize();
-        const top = this.window.isFullScreen() ? 0 : BAR_HEIGHT;
+        const top = this.window.isFullScreen() ? 0 : BAR_HEIGHT + (this.bookmarks.bar ? BOOKMARKS_HEIGHT : 0);
         this.active.view.setBounds({ x: 0, y: top, width, height: Math.max(0, height - top) });
+        if (this.findOpen) {
+            const boxWidth = Math.min(FIND_WIDTH, width);
+            this.findView.setBounds({ x: Math.max(0, width - boxWidth - FIND_MARGIN), y: top, width: boxWidth, height: FIND_HEIGHT });
+        }
     }
 
     sendTabs() {
@@ -515,17 +1017,21 @@ class Client {
         this.window.webContents.send("ohwc-tabs", {
             tabs: this.tabs.map(tab => ({
                 id: tab.id,
-                title: isBlank(tab.url) ? "New tab" : tab.title || hostOf(tab.url),
+                title: isBlank(tab.url) ? this.t("newTab") : tab.title || hostOf(tab.url),
                 loading: tab.loading,
+                icon: tab.icon,
                 active: tab === this.active
             })),
             nav: page && {
                 url: isBlank(this.active.url) ? "" : page.getURL() || this.active.url,
                 canGoBack: page.canGoBack(),
                 canGoForward: page.canGoForward(),
-                loading: this.active.loading
+                loading: this.active.loading,
+                canStar: !!this.activeLink(),
+                starred: this.isStarred()
             },
-            bigpointAgent: this.bigpointAgent
+            bigpointAgent: this.bigpointAgent,
+            maximized: this.window.isMaximized()
         });
     }
 
@@ -561,6 +1067,10 @@ class Client {
         } else if (input.control && input.code === "Tab") {
             const step = input.shift ? this.tabs.length - 1 : 1;
             this.select(this.tabs[(this.tabs.indexOf(this.active) + step) % this.tabs.length]);
+        } else if (input.control && input.shift && input.code === "KeyB") {
+            this.toggleBookmarksBar();
+        } else if (input.control && !input.shift && input.code === "KeyD") {
+            this.toggleStar();
         } else if (input.code === "F11") {
             this.window.setFullScreen(!this.window.isFullScreen());
         } else if (input.code === "F12" || (input.control && input.shift && input.code === "KeyI")) {
@@ -571,6 +1081,10 @@ class Client {
             this.navigate("forward");
         } else if ((input.control && input.code === "KeyL") || (input.alt && input.code === "KeyD") || input.code === "F6") {
             this.focusAddress();
+        } else if (input.control && input.code === "KeyF") {
+            this.openFind();
+        } else if (input.code === "F3" || (input.control && input.code === "KeyG")) {
+            this.findAgain(!input.shift);
         } else {
             return;
         }
@@ -658,6 +1172,113 @@ function hostOf(link) {
     } catch (err) {
         return "";
     }
+}
+
+// The site without its "www.", so a bookmark of "darkorbit.com" takes the icon of "www.darkorbit.com".
+function siteOf(link) {
+    return hostOf(link).toLowerCase().replace(/^www\./, "");
+}
+
+function faviconOf(link) {
+    try {
+        const target = new URL(link);
+        return target.protocol === "https:" || target.protocol === "http:" ? `${target.origin}/favicon.ico` : null;
+    } catch (err) {
+        return null;
+    }
+}
+
+// The icon at this address as a data: image, fetched on the page's session (its proxy, as the page's own requests) and
+// without its cookies; null when it isn't an image. A proxy that asks for a login gets the bot's, or the request fails.
+function downloadIcon(link, pageSession, proxy) {
+    return new Promise(resolve => {
+        let request;
+        try {
+            request = net.request({ url: link, session: pageSession, redirect: "follow" });
+        } catch (err) {
+            resolve(null);
+            return;
+        }
+
+        let done = false;
+        const finish = icon => {
+            if (!done) {
+                done = true;
+                clearTimeout(timer);
+                resolve(icon);
+            }
+        };
+        const stop = () => {
+            try {
+                request.abort();
+            } catch (err) {
+                // Already over.
+            }
+            finish(null);
+        };
+        const timer = setTimeout(stop, ICON_TIMEOUT_MS);
+
+        request.on("login", (authInfo, callback) => {
+            if (authInfo.isProxy && proxy && proxy.username) {
+                callback(proxy.username, proxy.password || "");
+            } else {
+                callback();
+            }
+        });
+        request.on("response", response => {
+            if (response.statusCode < 200 || response.statusCode >= 300) {
+                stop();
+                return;
+            }
+
+            const type = String([].concat(response.headers["content-type"] || "")[0]);
+            const chunks = [];
+            let size = 0;
+            response.on("data", chunk => {
+                size += chunk.length;
+                if (size > ICON_MAX_BYTES) {
+                    stop();
+                } else {
+                    chunks.push(chunk);
+                }
+            });
+            response.on("end", () => finish(iconFrom(Buffer.concat(chunks), type)));
+            response.on("error", () => finish(null));
+        });
+        request.on("error", () => finish(null));
+        request.end();
+    });
+}
+
+// PNG and JPEG come out as a small PNG; the kinds Electron's images don't read (ICO, GIF, WebP, SVG) as they came,
+// when they are small and are what they say. A page served instead (a 404 page with 200) is no icon.
+function iconFrom(buffer, type) {
+    if (!buffer.length) {
+        return null;
+    }
+
+    const image = nativeImage.createFromBuffer(buffer);
+    if (!image.isEmpty()) {
+        const { width, height } = image.getSize();
+        const sized = Math.max(width, height) > ICON_SIZE
+            ? image.resize(width >= height ? { width: ICON_SIZE, quality: "best" } : { height: ICON_SIZE, quality: "best" })
+            : image;
+        return bookmarks.iconOf(sized.toDataURL());
+    }
+
+    const head = buffer.slice(0, 12);
+    let mime = null;
+    if (head.slice(0, 4).toString("hex") === "00000100") {
+        mime = "image/x-icon";
+    } else if (head.slice(0, 4).toString("latin1") === "GIF8") {
+        mime = "image/gif";
+    } else if (head.slice(0, 4).toString("latin1") === "RIFF" && head.slice(8, 12).toString("latin1") === "WEBP") {
+        mime = "image/webp";
+    } else if (/svg/i.test(type) && /<svg[\s>]/i.test(buffer.slice(0, 4096).toString("utf8"))) {
+        mime = "image/svg+xml";
+    }
+
+    return mime && buffer.length <= 100000 ? bookmarks.iconOf(`data:${mime};base64,${buffer.toString("base64")}`) : null;
 }
 
 module.exports = Client;

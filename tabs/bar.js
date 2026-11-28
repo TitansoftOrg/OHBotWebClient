@@ -1,7 +1,54 @@
 // Draws the tab list and the address bar the main process sends (client.js sendTabs); clicks go back as
 // select/close, a tab dragged along the strip as move, a right click as menu, the address bar's buttons as
-// back/forward/reload/stop/agent and a typed address as go.
+// back/forward/reload/stop/agent, a typed address as go, the window's own buttons as minimize/maximize/closeWindow and
+// a right click on the logo as languageMenu. The star and the bookmarks bar send star/starMenu, openBookmark,
+// bookmarkMenu, barMenu and moreBookmarks. The texts come in the browser's language (client.js sendTexts).
 const strip = document.getElementById("tabs");
+
+const SVG = "http://www.w3.org/2000/svg";
+const GLOBE = "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm-1 17.9A8 8 0 0 1 4.2 10.2L9 15v1a2 2 0 0 0 2 2zm6.9-2.5A2 2 0 0 0 16 16h-1v-3a1 1 0 0 0-1-1H8v-2h2a1 1 0 0 0 1-1V7h2a2 2 0 0 0 2-2v-.4a8 8 0 0 1 2.9 12.8z";
+
+// A site's icon (a data: image from client.js), the spinner while its tab loads, a globe when it has none.
+function siteIcon(icon, loading) {
+    const box = document.createElement("span");
+    box.className = "favicon";
+    if (loading) {
+        box.classList.add("spinner");
+    } else if (icon) {
+        const image = document.createElement("img");
+        image.src = icon;
+        image.alt = "";
+        image.draggable = false;
+        image.addEventListener("error", () => image.replaceWith(globe()));
+        box.append(image);
+    } else {
+        box.append(globe());
+    }
+
+    return box;
+}
+
+function globe() {
+    const svg = document.createElementNS(SVG, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.classList.add("globe");
+    const shape = document.createElementNS(SVG, "path");
+    shape.setAttribute("d", GLOBE);
+    svg.append(shape);
+    return svg;
+}
+
+// The texts of the browser's language; the English ones in bar.html until they come.
+let texts = {};
+
+function text(key) {
+    return texts[key] || key;
+}
+
+// The keys stay as they are in every language, as in Chrome: "Back (Alt+Left)".
+function withKeys(key, keys) {
+    return `${text(key)} (${keys})`;
+}
 
 // Past this many pixels a press on a tab is a drag, not a click.
 const DRAG_START = 5;
@@ -36,7 +83,7 @@ function render(list) {
         const close = document.createElement("button");
         close.className = "close";
         close.textContent = "×";
-        close.title = "Close (Ctrl+W)";
+        close.title = withKeys("closeTab", "Ctrl+W");
         close.addEventListener("pointerdown", event => event.stopPropagation());
         close.addEventListener("click", () => window.tabs.send("close", tab.id));
 
@@ -54,7 +101,7 @@ function render(list) {
             window.tabs.send("menu", tab.id);
         });
 
-        item.append(title, close);
+        item.append(siteIcon(tab.icon, tab.loading), title, close);
         strip.append(item);
     }
 }
@@ -176,17 +223,23 @@ const reloadButton = document.getElementById("reload");
 const url = document.getElementById("url");
 const urlView = document.getElementById("urlView");
 const agentButton = document.getElementById("agent");
+const starButton = document.getElementById("star");
 
 // The active tab's address; the field shows it again whenever it isn't being typed in.
 let address = "";
 let loading = false;
 
 function showNav(nav, bigpointAgent) {
+    const starred = !!(nav && nav.starred);
+    starButton.disabled = !nav || !nav.canStar;
+    starButton.classList.toggle("on", starred);
+    starButton.title = withKeys(starred ? "removeBookmark" : "bookmarkThisTab", "Ctrl+D");
+
     backButton.disabled = !nav || !nav.canGoBack;
     forwardButton.disabled = !nav || !nav.canGoForward;
     loading = !!(nav && nav.loading);
     reloadButton.classList.toggle("loading", loading);
-    reloadButton.title = loading ? "Stop loading" : "Reload (Ctrl+F5)";
+    reloadButton.title = loading ? text("stopLoading") : withKeys("reload", "Ctrl+F5");
 
     address = nav ? nav.url : "";
     if (document.activeElement !== url) {
@@ -196,9 +249,7 @@ function showNav(nav, bigpointAgent) {
 
     agentButton.classList.toggle("on", bigpointAgent);
     agentButton.setAttribute("aria-pressed", String(bigpointAgent));
-    agentButton.title = bigpointAgent
-        ? "DarkOrbit's sites get the BigPoint client's user agent (on), other sites a normal Chrome's. Click to turn it off; pages take it when they load again."
-        : "Every site gets a normal Chrome's user agent (off). Click to give DarkOrbit's sites the BigPoint client's; pages take it when they load again.";
+    agentButton.title = text(bigpointAgent ? "agentOn" : "agentOff");
 }
 
 // The host stands out and the rest is dimmed; https:// is left out, as in Chrome.
@@ -223,11 +274,132 @@ function showAddress(link) {
     urlView.append(target.protocol === "http:" ? "http://" : "", host, rest === "/" ? "" : rest);
 }
 
+// The window's own buttons (it has no frame): maximize turns into restore while the window is maximized.
+const maximizeButton = document.getElementById("maximize");
+
+function showWindow(maximized) {
+    maximizeButton.classList.toggle("maximized", maximized);
+    maximizeButton.title = text(maximized ? "restore" : "maximize");
+}
+
+// The texts that don't change with the tabs; the others are drawn again with the last state.
+let lastState = null;
+
+function showTexts() {
+    document.getElementById("newTab").title = withKeys("newTab", "Ctrl+T");
+    document.getElementById("minimize").title = text("minimize");
+    document.getElementById("closeWindow").title = text("close");
+    backButton.title = withKeys("back", "Alt+Left");
+    forwardButton.title = withKeys("forward", "Alt+Right");
+}
+
+// Right click on the logo: the browser's language (client.js languageMenu).
+document.getElementById("logo").addEventListener("contextmenu", event => {
+    event.preventDefault();
+    window.tabs.send("languageMenu");
+});
+
+document.getElementById("minimize").addEventListener("click", () => window.tabs.send("minimize"));
+maximizeButton.addEventListener("click", () => window.tabs.send("maximize"));
+document.getElementById("closeWindow").addEventListener("click", () => window.tabs.send("closeWindow"));
+
 document.getElementById("newTab").addEventListener("click", () => window.tabs.send("new"));
 backButton.addEventListener("click", () => window.tabs.send("back"));
 forwardButton.addEventListener("click", () => window.tabs.send("forward"));
 reloadButton.addEventListener("click", () => window.tabs.send(loading ? "stop" : "reload"));
 agentButton.addEventListener("click", () => window.tabs.send("agent"));
+starButton.addEventListener("click", () => window.tabs.send("star"));
+// Its right click shows the bookmarks bar again once it is hidden.
+starButton.addEventListener("contextmenu", event => {
+    event.preventDefault();
+    window.tabs.send("starMenu");
+});
+
+// The bookmarks bar under the address bar: a click opens the bookmark here, a middle or Ctrl click in a new tab, a
+// right click on it or on the bar opens their menus. Those that don't fit go under the » at its end, as in Chrome.
+const bookmarkBar = document.getElementById("bookmarks");
+const bookmarkList = document.getElementById("bookmarkList");
+const moreButton = document.getElementById("moreBookmarks");
+let lastBookmarks = null;
+
+function renderBookmarks(data) {
+    lastBookmarks = data;
+    document.body.classList.toggle("bookmarksBar", !!data.bar);
+    bookmarkList.replaceChildren();
+
+    if (!data.items.length) {
+        const empty = document.createElement("span");
+        empty.className = "empty";
+        empty.textContent = text("bookmarksEmpty");
+        bookmarkList.append(empty);
+    }
+
+    for (const bookmark of data.items) {
+        const item = document.createElement("button");
+        item.className = "bookmark";
+        item.dataset.id = bookmark.id;
+        item.title = bookmark.title ? `${bookmark.title}\n${bookmark.url}` : bookmark.url;
+
+        const name = document.createElement("span");
+        name.className = "name";
+        name.textContent = bookmark.title || hostOf(bookmark.url);
+        item.append(siteIcon(bookmark.icon, false), name);
+
+        item.addEventListener("click", event => window.tabs.send("openBookmark", bookmark.id, event.ctrlKey ? "tab" : "here"));
+        item.addEventListener("mousedown", event => {
+            // The middle button would start the page's auto scroll.
+            if (event.button === 1) {
+                event.preventDefault();
+            }
+        });
+        item.addEventListener("auxclick", event => {
+            if (event.button === 1) {
+                window.tabs.send("openBookmark", bookmark.id, "tab");
+            }
+        });
+        item.addEventListener("contextmenu", event => {
+            event.preventDefault();
+            event.stopPropagation();
+            window.tabs.send("bookmarkMenu", bookmark.id);
+        });
+        bookmarkList.append(item);
+    }
+
+    fitBookmarks();
+}
+
+function hostOf(link) {
+    try {
+        return new URL(link).host;
+    } catch (err) {
+        return link;
+    }
+}
+
+// The bookmarks past the bar's right edge are hidden and listed under the ».
+let overflow = [];
+
+function fitBookmarks() {
+    overflow = [];
+    const room = bookmarkList.clientWidth;
+    for (const item of bookmarkList.querySelectorAll(".bookmark")) {
+        const hidden = overflow.length > 0 || item.offsetLeft + item.offsetWidth > room;
+        item.classList.toggle("hidden", hidden);
+        if (hidden) {
+            overflow.push(item.dataset.id);
+        }
+    }
+
+    moreButton.classList.toggle("hidden", overflow.length === 0);
+}
+
+new ResizeObserver(() => fitBookmarks()).observe(bookmarkList);
+moreButton.addEventListener("click", () => window.tabs.send("moreBookmarks", null, overflow));
+bookmarkBar.addEventListener("contextmenu", event => {
+    event.preventDefault();
+    window.tabs.send("barMenu");
+});
+window.tabs.onBookmarks(renderBookmarks);
 
 // A click into the field picks the whole address, as in Chrome; a second click places the caret.
 url.addEventListener("mousedown", event => {
@@ -253,8 +425,23 @@ window.tabs.onFocusAddress(() => {
     url.select();
 });
 
-window.tabs.onChange(state => {
+function showState(state) {
+    lastState = state;
     render(state.tabs);
     showNav(state.nav, state.bigpointAgent);
+    showWindow(state.maximized);
+}
+
+window.tabs.onChange(showState);
+window.tabs.onTexts(message => {
+    texts = message.texts || {};
+    document.documentElement.lang = message.code || "en";
+    showTexts();
+    if (lastState) {
+        showState(lastState);
+    }
+    if (lastBookmarks) {
+        renderBookmarks(lastBookmarks);
+    }
 });
 window.tabs.send("ready");

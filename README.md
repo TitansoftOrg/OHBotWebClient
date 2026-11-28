@@ -29,17 +29,45 @@ this repository.
   the original green.
 - One window with tabs (`tabs/`): every page the site opens (the game, the board, the shop) is a tab, and all of
   them share the session and the proxy. A second game tab isn't opened; the open one is shown instead. The + after the
-  last tab (Ctrl+T) opens an empty tab with the address bar ready. Tabs are
-  reordered by dragging them, as in Chrome (the others slide out of the way); a right click on one reloads, duplicates or closes it (or the others).
+  last tab (Ctrl+T) opens Google in a new tab with the address bar ready. A tab takes clicks up to the strip's top
+  edge. Tabs are reordered by dragging them, as in Chrome (the others slide out of the way); a right click on one reloads, duplicates or closes it (or the others).
+- No window frame since 1.1.0: the tab strip is the title bar, as in Chrome. Orbit Helper's logo sits at its start;
+  minimize, maximize/restore and close at its end, level with the tabs. Its empty part moves the window, a double
+  click maximizes it.
+- The browser speaks the languages Chrome does (`i18n.js`, the 53 of Electron's `locales/`; texts in
+  `strings/<code>.json`, missing ones from the base language, then `en-US`). It starts in the system language; a
+  right click on the logo picks another one or "System default", kept in `language.json` in the app's data folder
+  for every profile. The tab strip, menus, find box and the `Accept-Language` sent to sites change at once;
+  Chromium's own texts (form messages, error pages, `navigator.languages`) on the next start. Right-to-left
+  languages are not mirrored.
+- Find in page (Ctrl+F; `tabs/find.html`): a box at the page's top right; Enter/F3/Ctrl+G go to the next match,
+  Shift with them to the previous one, Esc closes it. It belongs to the tab it was opened on.
 - An address bar under the tabs: back, forward, reload/stop and the address (typed text that isn't an address is
   searched for). The **BP** switch at its end gives DarkOrbit's sites the BigPoint client's user agent (on, at every
   start); every other site, and DarkOrbit's with it off, gets a current Chrome's. Pages take it when they load
   again.
+- Site icons on the tabs. The main process downloads them through the page's own session (and proxy) and hands them
+  to the strip as `data:` images, so the strip itself never goes online.
+- A bookmarks bar under the address bar (`bookmarks.js`), kept in `bookmarks.json` in the app's data folder for every
+  profile. It starts with DarkOrbit, DarkOrbit Forum, Orbit Helper, Orbit Helper Bot and Orbit Helper Forum; any of
+  them can be deleted (after a confirmation). The star left of **BP** (Ctrl+D) adds or removes the open page. A
+  right click on the bar hides it (Ctrl+Shift+B, or a right click on the star, shows it again); bookmarks that don't
+  fit go under a » menu. Session parameters (dosid, sid...) are stripped from saved addresses, and a bookmark
+  clicked while the game tab is open opens in a new tab.
 - The engine is Chromium 87. Common functions newer sites call and it lacks (structuredClone, Array.prototype.at,
-  Object.hasOwn...) are added before the page's scripts (`inject/polyfills.js`); newer syntax, CSS and import maps
-  can't be, so some sites still break.
-- The page's right-click menu opens a link in a new tab or in the system browser, copies/saves images, and has
-  Inspect and Developer Tools (F12, Ctrl+Shift+I; in a window of their own).
+  Object.hasOwn...) are added before the page's scripts (`inject/polyfills.js`). Cascade layers (`@layer`, Chrome
+  99), in which Tailwind CSS 4 puts all of a site's styles, are copied out of their layers in order, and `@property`
+  defaults become a plain rule. Container queries (`@container`, Chrome 105), with which Google's results page lays
+  out its columns, are emulated: each container is measured and marked with the conditions its width meets, and the
+  queries' rules are copied under that mark (`inject/cssCompat.js`; a query matches any container ancestor with its
+  name, not only the nearest one). Newer syntax, the rest of newer CSS (`:is()`, `:where()`, `:has()`...) and import
+  maps can't be added, so some sites still break.
+- The page's right-click menu fits what was clicked, as in Chrome (`tools.js`): picked text (copy, search Google,
+  go to the address it is, print), a link (open in a new tab or in the system browser, save, copy its address), an
+  image/video (open in a new tab, save, copy, copy its address), a text field (spelling suggestions, undo/redo,
+  cut/copy/paste, paste as plain text, select all) and an empty spot (back, forward, reload, save as, print, full
+  screen, zoom, game language, view page source). Inspect ends every menu; Developer Tools open with F12 or
+  Ctrl+Shift+I, in a window of their own.
 - "Game language" in the right-click menu (`gameLanguage.js`): the game's languages, as the site's picker lists them.
   The pick reloads the page with `lang=<code>` and is kept; until one is picked the first page opens in the system
   language, or English when the game hasn't it.

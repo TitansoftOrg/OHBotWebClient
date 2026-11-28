@@ -1,11 +1,13 @@
 // The request Orbit Helper starts this browser with. It travels in the OHWC_LAUNCH environment variable as JSON -
 // never on the command line, which other programs can read:
 //
-//   { "server": "tr5", "dosid": "...", "profile": "123456",
+//   { "server": "tr5", "dosid": "...", "profile": "123456", "url": "https://...",
 //     "proxy": { "type": "http" | "socks5", "host": "...", "port": 8080, "username": "...", "password": "..." } }
 //
-// "proxy" is left out to connect directly. Started without a request (from the Start menu), the browser opens
-// darkorbit.com for a normal login. A request it can't use comes back as { error }: the browser then says so and
+// "proxy" is left out to connect directly. "url" (since 1.1.0) is the page to open instead of the account's start
+// page - the shop's payment page of a real-money item the bot's game view asked for; only an https page of the game's
+// own sites is taken, anything else is ignored and the start page opens. Started without a request (from the Start menu), the browser opens
+// darkorbit.com for a normal login. A request it can't use comes back as { error } (a text in strings/<language>.json): the browser then says so and
 // quits rather than open anything - above all never directly when a proxy was asked for.
 
 const VARIABLE = "OHWC_LAUNCH";
@@ -15,6 +17,9 @@ const SERVER_TAG = /^[a-z]{2,4}[0-9]{1,3}$/;
 
 // Only digits: it becomes a folder name.
 const PROFILE = /^[0-9]{1,12}$/;
+
+// Bigpoint's sites: the game, its login and its payment pages (client.js's BIGPOINT_DOMAINS).
+const GAME_DOMAINS = ["darkorbit.com", "bpsecure.com", "bigpoint.com", "bigpoint.net"];
 
 function take() {
     const raw = process.env[VARIABLE];
@@ -27,24 +32,41 @@ function take() {
     try {
         data = JSON.parse(raw);
     } catch (err) {
-        return { error: "The launch request could not be read." };
+        return { error: "launchUnreadable" };
     }
 
     if (!data || typeof data !== "object" || !SERVER_TAG.test(String(data.server)) || typeof data.dosid !== "string" || !/^[A-Za-z0-9]{8,128}$/.test(data.dosid)) {
-        return { error: "The launch request has no valid server or session." };
+        return { error: "launchNoSession" };
     }
 
     const proxy = proxyOf(data.proxy);
     if (data.proxy && !proxy) {
-        return { error: "The proxy in the launch request is not valid." };
+        return { error: "launchBadProxy" };
     }
 
     return {
         server: data.server,
         dosid: data.dosid,
         profile: PROFILE.test(String(data.profile)) ? String(data.profile) : null,
+        url: startUrlOf(data.url),
         proxy
     };
+}
+
+function startUrlOf(url) {
+    if (typeof url !== "string" || url.length > 2048) {
+        return null;
+    }
+
+    try {
+        const target = new URL(url);
+        const host = target.hostname.toLowerCase();
+        return target.protocol === "https:" && GAME_DOMAINS.some(domain => host === domain || host.endsWith(`.${domain}`))
+            ? target.href
+            : null;
+    } catch (err) {
+        return null;
+    }
 }
 
 function proxyOf(proxy) {
