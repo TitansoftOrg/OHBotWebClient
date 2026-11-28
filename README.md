@@ -76,18 +76,22 @@ this repository.
   the site refuses (`loginError`) is reported once. Logging out on the site closes the browser instead.
 - Removed: the self-updater, the `darkorbit-client://` protocol, `ignore-certificate-errors`, command-line options,
   the saved-accounts manager and auto-login, the tray (and its "Copy SID"), the settings window, the developer tools
-  (DarkDev, the packet dumper, custom JS/CSS/load), the WebSocket API mode, and the Linux and macOS Flash plugins.
+  (DarkDev, the packet dumper, custom JS/CSS/load), the WebSocket API mode, and the macOS Flash plugin.
 
 ## Building
 
-Needs Node.js and Windows.
+Needs Node.js; Windows for the setup, Linux (WSL works) for the AppImage.
 
 ```
 npm install
-npm run dist
+npm run dist          # Windows: dist/OH-Bot-Web-Client-Setup-<version>.exe
+npm run dist:linux    # Linux:   dist/OH-Bot-Web-Client-<version>.AppImage
 ```
 
-The setup is written to `dist/OH-Bot-Web-Client-Setup-<version>.exe`. `npm start` runs it from the source.
+`npm start` runs it from the source. node_modules can't be shared between the two: on Linux, install from a copy of
+the folder without it.
 
-The Flash plugin (`flash/pepflashplayer.dll`) is Adobe's and comes from the original project; Electron 11.5.0 is
-the last Electron that can load it.
+The Flash plugins (`flash/pepflashplayer.dll`, `flash/libpepflashplayer.so`) are Adobe's and come from the original
+project; Electron 11.5.0 is the last Electron that can load them. On Linux the bot starts the AppImage with
+`--no-sandbox`, and unpacked to /tmp (`APPIMAGE_EXTRACT_AND_RUN=1`) where libfuse 2 is missing, as on Ubuntu 22.04
+and later.
